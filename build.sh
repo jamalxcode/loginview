@@ -11,7 +11,9 @@ VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
 # Without this, the finished app would contain the name of the home folder it was built in.
 export RUSTFLAGS="--remap-path-prefix=$HOME=~"
 if [ "$KIND" = release ]; then cargo build --release --bin LoginControl; else cargo build --bin LoginControl; fi
-APP="build/$KIND/Login Control.app"
+# Set OUT to build somewhere else, for example while the usual copy is open.
+OUT="${OUT:-build}"
+APP="$OUT/$KIND/Login Control.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp assets/AppIcon.icns "$APP/Contents/Resources/"
@@ -33,9 +35,9 @@ cat > "$APP/Contents/Info.plist" <<P
 </dict></plist>
 P
 codesign --force --sign - "$APP"
-echo "Built: $PWD/$APP"
+echo "Built: $APP"
 if [ -n "$ZIP" ]; then
-  rm -f "build/LoginControl.zip"
-  ditto -c -k --norsrc --noextattr --keepParent "$APP" "build/LoginControl.zip"
-  echo "Zipped: $PWD/build/LoginControl.zip"
+  rm -f "$OUT/LoginControl.zip"
+  ditto -c -k --norsrc --noextattr --keepParent "$APP" "$OUT/LoginControl.zip"
+  echo "Zipped: $OUT/LoginControl.zip"
 fi

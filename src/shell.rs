@@ -1,5 +1,5 @@
 //! Runs system tools directly, never through a shell, with a time limit.
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -9,11 +9,13 @@ pub struct Output {
     pub err: String,
 }
 
-pub fn run(tool: &str, args: &[&str], limit: Duration) -> Output {
+pub fn run(tool: &str, args: &[&str], limit: Duration) -> Output { run_with(tool, args, "", limit) }
+/// `input` goes to the tool's standard input, which other programs can't see.
+pub fn run_with(tool: &str, args: &[&str], input: &str, limit: Duration) -> Output {
     let child = Command::new(tool)
         .args(args)
         .env("LC_ALL", "C")
-        .stdin(Stdio::null())
+        .stdin(if input.is_empty() { Stdio::null() } else { Stdio::piped() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn();
@@ -21,6 +23,7 @@ pub fn run(tool: &str, args: &[&str], limit: Duration) -> Output {
         Ok(c) => c,
         Err(e) => return Output { ok: false, out: String::new(), err: e.to_string() },
     };
+    if let Some(mut i) = child.stdin.take() { let _ = i.write_all(input.as_bytes()); }
     let mut o = child.stdout.take().expect("piped");
     let mut e = child.stderr.take().expect("piped");
     let read_out = std::thread::spawn(move || {

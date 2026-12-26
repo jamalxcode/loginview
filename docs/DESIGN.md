@@ -12,6 +12,7 @@ Why Login Control works the way it does, and what could come next.
 
 - It follows the usual Mac layout: a sidebar for the four lists, a sortable table in the middle, an inspector on the right, and a unified toolbar with search.
 - It uses real AppKit controls instead of lookalikes, so light and dark mode, text selection and keyboard shortcuts come from macOS.
+- Stopping, opening at login and uninstalling are three separate things, and the first two say that the app stays installed. When nothing is running, Stop is greyed out with the reason instead of missing.
 - Every action is available from the inspector, the right-click menu and the menu bar.
 - Risky actions ask first in a sheet. For those, Return does nothing, so a stray key press can't lose work.
 - A menu bar eye shows a number only when something is new.
@@ -24,6 +25,29 @@ Why Login Control works the way it does, and what could come next.
 - A script is judged by its own file, not by the tool that runs it. A script run by `node` is not "made by" the makers of Node.
 - The maker's name comes from the code signature, and counts only if the certificate leads back to Apple. Anyone can write a name in a certificate.
 - The first look is the starting point. After that, anything new is a new arrival, and so is something whose maker changed.
+
+## Telling good from bad
+
+- Every program gets one of three verdicts, with its reasons next to it. The panel stays compact: one short value per line, and the longer story in a tooltip.
+- **Suspicious** needs a strong sign: Apple revoked it, it was changed after signing, it uses Apple's name, three or more virus scanners flag it, or nobody vouches for it and it starts by itself from a hidden folder or has a random-looking name.
+- **Trusted** means Apple made it, reviewed it or scanned it, and nothing speaks against it. Everything else is **Unknown**, which is normal for home-made tools.
+- One or two virus scanners flagging something is often a false alarm, so that alone gives Unknown.
+- Changed files next to an intact program are only a note, because some apps change themselves.
+- Things that need a look come first. Trusted things are tucked away but one click from view, and a search always covers them.
+- **I Know This** remembers why something needed a look. If the maker, the signature, what it starts or that reason changes, it comes back.
+
+## Going online
+
+- Nothing goes online without a click, and the first click says what is sent.
+- The app catalog is downloaded whole, so looking something up tells nobody what is installed.
+- VirusTotal gets a fingerprint, never a file. Ask Claude shows its exact text before sending it.
+- Keys live in the keychain. Without them, everything else still works.
+
+## Staying on guard
+
+- Opening at login is off until the person turns it on. It then waits in the menu bar without a window.
+- A notification comes for anything new that starts by itself, that nobody vouches for, or that changed. A trusted app that was simply opened stays quiet.
+- Remove in a notification only opens the list of files. Nothing moves without a second yes.
 
 ## Acting safely
 
@@ -44,18 +68,17 @@ The rule since then is that nothing automatic may raise a prompt. That list now 
 - The app checks only when asked. An app about unwanted background activity shouldn't go online by itself.
 - It reads the newest release of this repository, compares version numbers and asks before doing anything.
 - The download must come from this repository's releases and match GitHub's checksum. The app inside must have the right identity and version, and an intact signature.
-- The new and old app trade places in a single step, so there is never a moment without an app. The old one goes to the Trash.
+- The new and old app trade places in a single step, so there is never a moment without an app. One old version is kept as a zip file. It used to go to the Trash, but there it made cleaning apps offer to remove this app's settings.
 - **Known limit:** the app has an ad hoc signature, which doesn't say who made it. Anyone who could publish to this repository could publish an update.
 
 ## Why Rust with AppKit
 
 Rust was the choice for the whole app. The `objc2` libraries let it use Apple's own controls directly, so the app stays
-under 2 MB of code and needs no web view.
+small and needs no web view.
 
 ## Ideas for later
 
 - Sign with an Apple Developer ID and have Apple notarize it. This would remove the first-open warning and let updates prove who made them.
-- An optional notification when something new appears.
-- An option to open the app itself at login, so it keeps watching.
+- A rule that stops something again whenever it comes back.
 - List browser extensions and other add-ons.
 - A build that also runs on Intel Macs.

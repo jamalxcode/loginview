@@ -27,6 +27,10 @@ impl Item {
         Item { id, name, kind, label: None, plist: None, program: None, app: None, enabled: true,
                always_restarts: false, every_seconds: None, developer: None }
     }
+    /// What it runs and how often, to notice when that changes. An updated version folder doesn't count.
+    pub fn setup(&self) -> Option<String> {
+        Some(format!("{} restarts:{} every:{}", grouping::stable(self.program.as_deref()?), self.always_restarts, self.every_seconds.unwrap_or(0)))
+    }
     pub fn subject(&self) -> Option<&str> { self.app.as_deref().or(self.program.as_deref()) }
 }
 

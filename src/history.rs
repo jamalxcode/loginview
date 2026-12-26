@@ -13,6 +13,14 @@ pub struct Seen {
     pub first_seen: u64,
     pub known: bool,
     pub maker_changed: bool,
+    /// What it runs and how often, for things that start by themselves.
+    #[serde(default)]
+    pub setup: Option<String>,
+    #[serde(default)]
+    pub setup_changed: bool,
+    /// Why it needed a look when the person said they know it. If that ever reads differently, it comes back.
+    #[serde(default)]
+    pub familiar: Option<String>,
 }
 
 pub struct Sighting {
@@ -22,6 +30,7 @@ pub struct Sighting {
     /// None when the maker can't be read right now, for example because the file is gone.
     pub maker: Option<String>,
     pub verified: bool,
+    pub setup: Option<String>,
 }
 
 /// Something switched off here, kept so it can be switched back on.
@@ -113,6 +122,10 @@ impl History {
         self.save()
     }
     pub fn first_seen(&self, id: &str) -> Option<u64> { self.file.seen.get(id).map(|s| s.first_seen) }
+    pub fn changed(&self, id: &str) -> Option<&'static str> {
+        let s = self.file.seen.get(id)?;
+        if s.maker_changed { Some("its maker changed") } else if s.setup_changed { Some("what it starts changed") } else { None }
+    }
     pub fn began(&self) -> Option<u64> { self.file.began }
     pub fn is_new(&self, id: &str) -> bool { self.file.seen.get(id).is_some_and(|s| !s.known) }
     pub fn arrivals(&self) -> Vec<(&String, &Seen)> {
@@ -129,20 +142,32 @@ impl History {
         let mut added = false;
         let mut fresh = vec![];
         for s in list {
+            if let (Some(old), Some(new)) = (self.file.seen.get_mut(&s.id), &s.setup) {
+                if old.setup.as_ref().is_some_and(|o| o != new) {
+                    old.known = false;
+                    old.setup_changed = true;
+                    old.familiar = None;
+                    old.first_seen = now;
+                    fresh.push(s.id.clone());
+                }
+                added |= old.setup.as_ref() != Some(new);
+                old.setup = Some(new.clone());
+            }
             match (self.file.seen.get_mut(&s.id), s.maker) {
                 (Some(old), Some(m)) if old.maker != m => {
                     old.maker = m;
                     old.verified = s.verified;
                     old.known = false;
                     old.maker_changed = true;
+                    old.familiar = None;
                     old.first_seen = now;
-                    fresh.push(s.id);
+                    if fresh.last() != Some(&s.id) { fresh.push(s.id); }
                 }
                 (Some(_), _) => {}
                 (None, m) => {
                     self.file.seen.insert(s.id.clone(), Seen {
                         name: s.name, path: s.path, maker: m.unwrap_or_default(), verified: s.verified,
-                        first_seen: now, known: baseline || expected, maker_changed: false,
+                        first_seen: now, known: baseline || expected, maker_changed: false, setup: s.setup, setup_changed: false, familiar: None,
                     });
                     added = true;
                     if !baseline && !expected { fresh.push(s.id); }
@@ -155,10 +180,16 @@ impl History {
     }
     pub fn mark_known(&mut self, ids: &[String]) -> std::io::Result<()> {
         for i in ids {
-            if let Some(s) = self.file.seen.get_mut(i) { s.known = true; }
+            if let Some(s) = self.file.seen.get_mut(i) { (s.known, s.maker_changed, s.setup_changed) = (true, false, false); }
         }
         self.save()
     }
+    /// Keeps something out of the way for as long as `why` stays the same. None brings it back.
+    pub fn set_familiar(&mut self, id: &str, why: Option<String>) -> std::io::Result<()> {
+        if let Some(s) = self.file.seen.get_mut(id) { s.familiar = why; }
+        self.save()
+    }
+    pub fn familiar(&self, id: &str) -> Option<&str> { self.file.seen.get(id)?.familiar.as_deref() }
     fn save(&self) -> std::io::Result<()> {
         if let Some(d) = self.path.parent() { std::fs::create_dir_all(d)?; }
         let tmp = self.path.with_extension("tmp");
@@ -171,7 +202,7 @@ impl History {
 mod tests {
     use super::*;
     fn s(id: &str, maker: &str) -> Sighting {
-        Sighting { id: id.into(), name: id.into(), path: None, maker: Some(maker.into()), verified: true }
+        Sighting { id: id.into(), name: id.into(), path: None, maker: Some(maker.into()), verified: true, setup: None }
     }
     #[test]
     fn baseline_then_arrivals_then_maker_change() {
@@ -186,6 +217,16 @@ mod tests {
         assert_eq!(h.record(vec![s("a", "Other")], 4, false).unwrap(), ["a"]);
         assert!(h.record(vec![s("c", "Dev")], 5, true).unwrap().is_empty());
         assert!(!h.is_new("c"));
+        let run = |x: &str| vec![Sighting { setup: Some(x.into()), ..s("a", "Other") }];
+        assert!(h.record(run("one"), 6, false).unwrap().is_empty()); // The first look at its setup.
+        h.set_familiar("a", Some("why".into())).unwrap();
+        assert_eq!(h.familiar("a"), Some("why"));
+        assert_eq!(h.record(run("two"), 7, false).unwrap(), ["a"]);
+        assert_eq!(h.familiar("a"), None); // A change brings it back.
+        assert_eq!(h.changed("a"), Some("its maker changed"));
+        h.mark_known(&["a".into()]).unwrap();
+        assert_eq!(h.changed("a"), None);
+        assert!(h.record(run("two"), 8, false).unwrap().is_empty());
         std::fs::remove_file(p).unwrap();
     }
 }

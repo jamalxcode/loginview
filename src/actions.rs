@@ -25,10 +25,10 @@ pub fn protected(g: &Group) -> bool {
 const PATIENT: Duration = Duration::from_secs(180);
 
 /// macOS shows its own password window. This app never sees the password.
-fn as_admin(command: &str, reason: &str) -> Result<(), String> {
+pub(crate) fn as_admin(command: &str, reason: &str) -> Result<String, String> {
     let script = "on run argv\ndo shell script (item 1 of argv) with prompt (item 2 of argv) with administrator privileges\nend run";
     let r = shell::run("/usr/bin/osascript", &["-e", script, command, reason], PATIENT);
-    if r.ok { Ok(()) }
+    if r.ok { Ok(r.out) }
     else if r.err.contains("-128") { Err("The administrator password was cancelled, so that part wasn’t changed.".into()) }
     else { Err(r.err.trim().to_string()) }
 }
@@ -99,7 +99,7 @@ pub fn off_by(i: &Item) -> OffBy {
 fn launchctl(cmds: &[Vec<String>], admin: bool, reason: &str) -> Result<(), String> {
     if admin {
         let line: Vec<String> = cmds.iter().map(|c| format!("/bin/launchctl {}", c.iter().map(|a| shell::quote(a)).collect::<Vec<_>>().join(" "))).collect();
-        return as_admin(&line.join("; "), reason);
+        return as_admin(&line.join("; "), reason).map(drop);
     }
     let mut last = Ok(());
     for c in cmds {
@@ -141,6 +141,12 @@ pub fn turn_off(i: &Item) -> Result<TurnedOff, String> {
         _ => return Err(format!("Only System Settings can change {}.", i.name)),
     }
     Ok(t)
+}
+
+/// For something that was turned off elsewhere, so there is no saved entry.
+pub fn as_turned_off(i: &Item) -> TurnedOff {
+    let list = off_by(i) == OffBy::LoginList;
+    TurnedOff { name: i.name.clone(), label: i.label.clone().filter(|_| !list), plist: i.plist.clone().filter(|_| !list), app: i.app.clone().filter(|_| list), system_wide: i.kind == Kind::Daemon, date: now() }
 }
 
 pub fn turn_on(t: &TurnedOff) -> Result<(), String> {

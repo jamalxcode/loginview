@@ -11,15 +11,34 @@ macOS blocks it the first time you open it. [Install](#install) says what to do.
 
 ## What it does
 
+- **A verdict for everything:** Trusted, Unknown or Suspicious, with the reasons. Suspicious and unknown items come first. Trusted ones, and ones you mark with **I Know This**, are tucked away.
 - **Running Now:** everything running outside macOS itself, with who made it, its memory and its processor use. Helpers are grouped under their app.
 - **Starts at Login:** login apps, background agents, system-wide services, scheduled commands and leftover helper files.
-- **Just Appeared:** anything that wasn't there before. An eye in the menu bar counts new arrivals.
+- **Just Appeared:** anything that wasn't there before. An eye in the menu bar counts new arrivals, and a notification lets you Keep, Stop or Remove them.
 - **Off & Removed:** what you turned off or uninstalled, so you can undo it.
 
-You can stop something, stop it and keep it off, pause and resume it, force it to stop, or uninstall it. Uninstalling
-shows you the app's files first, then moves the ones you tick to the Trash.
+Each item has an **Open at login** switch and **Stop**, **Pause** and **Force Stop** buttons. All of them keep the app
+installed. **Uninstall** is separate. It shows you the app's files first, then moves the ones you tick to the Trash.
 
-It watches only while it's open. Closing the window keeps it running in the menu bar. It doesn't list browser extensions.
+It watches only while it's open. Closing the window keeps it running in the menu bar, and **Settings** has an option to
+open it at login. It doesn't list browser extensions.
+
+## What it can tell you about an app
+
+| | Where it comes from |
+|---|---|
+| Apple's check: scanned by Apple, signature intact, changed or revoked | This Mac. macOS may ask Apple whether a certificate was revoked. |
+| Where it came from and when | This Mac. macOS seldom records the website. |
+| Which app a helper or leftover belongs to, and whether it looks safe to remove | This Mac, and more reliably after **Check Online** |
+| Hidden folders, restarting by itself, using Apple's name, random-looking names | This Mac |
+| Whether its maker or what it starts has changed | This Mac |
+| What you let it access, such as the camera or keystrokes | This Mac, after you give Login Control Full Disk Access |
+| The servers it's connected to | This Mac. System-wide services stay hidden. |
+| What it does, and who runs those servers | **Check Online** |
+| Whether virus scanners know it | **Check Online**, with your own free VirusTotal key |
+| A plain explanation and a suggestion | **Ask Claude**, with your own Claude key |
+
+A verdict is an opinion based on these checks. No app can prove that another one is safe.
 
 ## Install
 
@@ -33,7 +52,8 @@ You need a Mac with Apple silicon and macOS 14 or later. It has been tested on m
 ## Update
 
 Choose **Login Control > Check for Updates…**. If there is a newer release, the app asks first, then downloads it,
-checks it, replaces itself and reopens. The old version goes to the Trash. It never checks by itself.
+checks it, replaces itself and reopens. It never checks by itself.
+One old version is kept as `Previous Version.zip` in `~/Library/Application Support/Login Control`.
 
 The checks catch a damaged or mixed up download. They can't prove who made it, because the app isn't signed with a
 developer certificate. In practice, you are trusting this GitHub repository. After an update, macOS may ask again for permissions you gave the
@@ -46,13 +66,24 @@ The app never asks for an administrator by itself. macOS asks for Touch ID or a 
 - choose **Get Full List**, which reads the list behind Login Items in System Settings
 - stop, turn off or remove a system-wide service
 - remove files that belong to the system
+- choose **Read Its Maker** for a file only administrators may read
+
+macOS asks once whether Login Control may send notifications. Full Disk Access is optional.
 
 Apple doesn't let one app flip another app's switches in Login Items, so for those the app opens the right page in System Settings.
 
 ## Privacy
 
 What the app sees stays on your Mac. Its history is in `~/Library/Application Support/Login Control/history.json`.
-It goes online only when you check for updates, and then it contacts only GitHub.
+It goes online only when you choose one of these:
+
+| You choose | What is sent, and where |
+|---|---|
+| **Check for Updates** | A request to GitHub |
+| **Check Online** | A request for Homebrew's whole public app list, so nobody learns which app you look up. The addresses of servers the app is connected to go to rdap.org and the public internet registries. With a VirusTotal key, the app's fingerprint goes to VirusTotal. The app itself is never uploaded. |
+| **Ask Claude** | The findings go to Anthropic. You see the exact text first. Your home folder's name is left out. |
+
+Your keys are kept in your Mac's keychain.
 
 ## Build it yourself
 
@@ -85,6 +116,10 @@ This makes `build/release/Login Control.app`.
 ## Not tested yet
 
 - **Get Full List** with a real approval
+- **Read Its Maker** with a real approval
+- VirusTotal and Claude with a real key. Wrong keys and a pretend Claude server were tested.
+- What an app can access, with Full Disk Access given
+- Notifications on screen. What their buttons do was tested.
 - Taking an app out of Open at Login
 - Stopping, turning off or removing system-wide services and files owned by the system
 
@@ -96,6 +131,9 @@ This makes `build/release/Login Control.app`.
 | `src/startup.rs` | What starts at login |
 | `src/history.rs` | What was there before, and what can be undone |
 | `src/actions.rs`, `src/leftovers.rs` | Stop, pause, turn off, uninstall, and which files may be touched |
+| `src/insight.rs` | The checks on this Mac, and the verdict |
+| `src/online.rs` | Check Online, Ask Claude and the keys |
+| `src/notice.rs` | Notifications, and opening at login |
 | `src/update.rs` | Updates |
 | `src/view.rs`, `src/ui.rs` | Wording and rules, then the AppKit window |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | Design ideas and the reasons behind them |

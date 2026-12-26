@@ -59,4 +59,36 @@ uninstalling, putting back, and turning an agent off and on had all been tried o
 "An update function" was read as the app being able to update itself, which became **Check for Updates…** in version 0.2.0.
 The picture became the app icon, with faint specks outside its edge cleaned up and the artwork itself unchanged.
 
+## 8. More insight
+
+> can we have more insight about the app, especially if it is harmful or useful, or there are suspicions about it ? give me 10 ways to make this happen
+
+Claude listed ten: a verdict with reasons, what the app does, Apple's check, a virus scan by fingerprint, where it came
+from, what it can access, the servers it talks to, sneaky behaviour, warnings about changes, and asking Claude.
+
+> do it all , but have it presented in compact form
+
+> can i get more info about apps like this ?
+
+This was about a leftover helper file. Helpers and leftovers got the same panel, which also says which app they belonged to
+and whether they look safe to remove.
+
+> i might want to stop the app from running at login like this one, but i dont want to remove it, add a button, or make it clear if a button exists on doing that
+
+> also i want to kill the process but not remove it also
+
+This became the **Open at login** switch, and Stop buttons that say the app stays installed.
+
+The owner also noticed a cleaning app popping up. The updater had put the old version in the Trash, and the cleaning app
+offered to remove this app's settings along with it. Old versions are now kept as a zip file instead.
+
+## 9. From a list to a guard
+
+Asked for a critique, Claude named nine gaps and suggested five of them: opening at login, notifications, a note while the
+login list is incomplete, suspicious items first, and an "I know this" mark.
+
+> do 1, 2, 3, 5 and 6
+
+All of this is in version 0.3.0.
+
 The reasons behind these choices are in [DESIGN.md](DESIGN.md).

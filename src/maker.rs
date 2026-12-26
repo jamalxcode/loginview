@@ -1,13 +1,14 @@
 //! Who made a program, according to its signature. A name only counts when the certificate chains to Apple.
 use crate::shell;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Trust { Apple, AppStore, Identified, SelfSigned, Unsigned, Missing, Unreadable }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Maker {
     pub trust: Trust,
     pub name: String,
@@ -54,18 +55,20 @@ fn read(path: &str) -> Maker {
     }
     let limit = Duration::from_secs(20);
     let d = shell::run("/usr/bin/codesign", &["-d", "--verbose=2", path], limit).err;
-    let field = |k: &str| d.lines().find_map(|l| l.strip_prefix(k)).map(str::to_string);
-    let Some(leaf) = field("Authority=") else {
-        return plain(Trust::Unsigned, "Unknown");
-    };
     let meets = |r: &str| shell::run("/usr/bin/codesign", &["--verify", "--ignore-resources", &format!("-R={r}"), path], limit).ok;
+    if !d.lines().any(|l| l.starts_with("Authority=")) { return parse(&d, false, false); }
+    let chain = meets("anchor apple generic");
+    parse(&d, chain, chain && meets("anchor apple"))
+}
+
+/// Reads what `codesign -d` printed. `chain` is whether the certificate leads to Apple, and `apple` whether it is Apple's own.
+pub(crate) fn parse(d: &str, chain: bool, apple: bool) -> Maker {
+    let plain = |trust, name: &str| Maker { trust, name: name.into(), team: None };
+    let field = |k: &str| d.lines().find_map(|l| l.strip_prefix(k)).map(str::to_string);
+    let Some(leaf) = field("Authority=") else { return plain(Trust::Unsigned, "Unknown") };
     let team = field("TeamIdentifier=").filter(|t| t != "not set");
-    if !meets("anchor apple generic") {
-        return Maker { trust: Trust::SelfSigned, name: format!("Self-signed as “{leaf}”"), team: None };
-    }
-    if meets("anchor apple") {
-        return plain(Trust::Apple, "Apple");
-    }
+    if !chain { return plain(Trust::SelfSigned, &format!("Self-signed as “{leaf}”")); }
+    if apple { return plain(Trust::Apple, "Apple"); }
     if leaf == "Apple Mac OS Application Signing" {
         return Maker { trust: Trust::AppStore, name: "App Store developer".into(), team };
     }

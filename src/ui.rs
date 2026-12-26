@@ -1,12 +1,15 @@
 //! Native AppKit front end: sidebar, table, inspector, toolbar, menu bar and alerts.
 //! Everything here runs on the main thread. Scans and actions run on worker threads and report back.
-use crate::view::{self, Act, COLUMNS, Data, Info, Row, SECTIONS, Section};
+use crate::notice::{self, Answer};
+use crate::view::{self, Act, COLUMNS, Data, Info, Insight, Row, SECTIONS, Section, Tone};
 use dispatch2::DispatchQueue;
 use lccore::actions::{self, Problems};
 use lccore::grouping::{self, Group};
 use lccore::history::{History, Sighting, TurnedOff};
 use lccore::leftovers::{Leftover, Rules};
 use lccore::startup::{self, Item, Kind};
+use lccore::insight::{self, Subject, Verdict};
+use lccore::online::{self, Key};
 use lccore::{maker, procs, update};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
@@ -17,7 +20,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 thread_local!(static APP: OnceCell<Retained<Controller>> = const { OnceCell::new() });
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -27,7 +30,7 @@ static FULL: Mutex<Vec<Item>> = Mutex::new(Vec::new());
 /// Set while the first full list is on its way in, so it doesn't count as a wave of new arrivals.
 static EXPECTED: AtomicBool = AtomicBool::new(false);
 
-fn ns(s: &str) -> Retained<NSString> { NSString::from_str(s) }
+pub(crate) fn ns(s: &str) -> Retained<NSString> { NSString::from_str(s) }
 fn home() -> String { std::env::var("HOME").unwrap_or_default() }
 fn rules() -> Rules {
     #[allow(unused_mut)]
@@ -50,7 +53,7 @@ fn date_text(t: i64) -> String {
     NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(&d, NSDateFormatterStyle::MediumStyle, NSDateFormatterStyle::ShortStyle).to_string()
 }
 /// Runs `f` with the controller on the main thread, from any thread.
-fn on_main(f: impl FnOnce(&Controller) + Send + 'static) {
+pub(crate) fn on_main(f: impl FnOnce(&Controller) + Send + 'static) {
     DispatchQueue::main().exec_async(move || APP.with(|a| if let Some(c) = a.get() { f(c) }));
 }
 
@@ -61,6 +64,10 @@ struct Views {
     details: Retained<NSStackView>,
     empty: Retained<NSTextField>,
     status: Retained<NSStatusItem>,
+    banner: Retained<NSStackView>,
+    foot: Retained<NSStackView>,
+    count: Retained<NSTextField>,
+    fold: Retained<NSButton>,
 }
 
 pub struct Ivars {
@@ -75,7 +82,29 @@ pub struct Ivars {
     apple: Cell<bool>,
     filling: Cell<bool>,
     scanned: Cell<bool>,
+    /// What was found out about each program that was looked at, and when.
+    insights: RefCell<HashMap<String, (Insight, Instant)>>,
+    /// The program being looked at right now, so it isn't started twice.
+    looking: RefCell<Option<String>>,
+    /// A login switch that was just flipped, shown that way until the Mac has been checked again.
+    flipped: RefCell<Option<(String, bool)>>,
+    settings: OnceCell<SettingsWindow>,
+    /// Whether trusted and recognised things are shown too.
+    unfolded: Cell<bool>,
+    /// An answer to a notification that came before the first look at this Mac was done.
+    waiting: RefCell<Option<(Answer, String)>>,
+    /// Arrivals not announced yet, until it's clear whether they also start by themselves.
+    arrived: RefCell<Vec<String>>,
 }
+
+struct SettingsWindow { login: Retained<NSButton>, login_note: Retained<NSTextField>, notify: Retained<NSButton>, window: Retained<NSWindow>, rows: Vec<(Key, Retained<NSSecureTextField>, Retained<NSButton>)>, disk: Retained<NSTextField> }
+
+/// Whether a key was saved. Asking the keychain itself could make macOS ask for approval.
+fn has_key(k: Key) -> bool {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("LC_KEY").is_some() { return true; }
+    NSUserDefaults::standardUserDefaults().boolForKey(&ns(&format!("HasKey{}", k.name()))) }
+fn set_has_key(k: Key, on: bool) { NSUserDefaults::standardUserDefaults().setBool_forKey(on, &ns(&format!("HasKey{}", k.name()))); }
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -173,6 +202,25 @@ define_class!(
                 if let Ok(s) = i.downcast::<NSSearchToolbarItem>() { s.beginSearchInteraction(); }
             }
         }
+        #[unsafe(method(loginSwitch:))]
+        fn login_switch(&self, s: &NSSwitch) { self.flip_login(s.state() == NSControlStateValueOn); }
+        #[unsafe(method(fold:))]
+        fn fold(&self, _s: Option<&AnyObject>) { self.ivars().unfolded.set(!self.ivars().unfolded.get()); self.reload(); }
+        #[unsafe(method(openAtLogin:))]
+        fn open_at_login(&self, b: &NSButton) {
+            if let Err(e) = notice::open_at_login(b.state() == NSControlStateValueOn) { self.tell("That couldn’t be changed", &e); }
+            self.fill_settings();
+        }
+        #[unsafe(method(notify:))]
+        fn notify(&self, b: &NSButton) { notice::want(b.state() == NSControlStateValueOn); }
+        #[unsafe(method(openSettings:))]
+        fn open_settings(&self, _s: Option<&AnyObject>) { self.show_settings(); }
+        #[unsafe(method(keyButton:))]
+        fn key_button(&self, b: &NSButton) { self.save_or_remove_key(b.tag() as usize); }
+        #[unsafe(method(diskAccess:))]
+        fn disk_access(&self, _s: Option<&AnyObject>) { open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"); }
+        #[unsafe(method(getKey:))]
+        fn get_key(&self, b: &NSButton) { open_url(if b.tag() == 0 { "https://www.virustotal.com/gui/my-apikey" } else { "https://platform.claude.com/settings/keys" }); }
         #[unsafe(method(checkForUpdates:))]
         fn check_for_updates(&self, _s: Option<&AnyObject>) { self.look_for_update(); }
         #[unsafe(method(openWindow:))]
@@ -264,6 +312,7 @@ impl Controller {
             views: OnceCell::new(), data: RefCell::default(), history: RefCell::new(History::open(path, actions::now())), rows: RefCell::default(),
             section: Cell::new(Section::Running), selected: RefCell::default(), shown: RefCell::default(), search: RefCell::default(),
             apple: Cell::new(false), filling: Cell::new(false), scanned: Cell::new(false),
+            insights: RefCell::default(), looking: RefCell::default(), flipped: RefCell::default(), settings: OnceCell::new(), unfolded: Cell::new(false), waiting: RefCell::default(), arrived: RefCell::default(),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -274,11 +323,12 @@ impl Controller {
             let shown = self.ivars().shown.borrow();
             let a = Act::ALL.get(m.tag() as usize);
             if a == Some(&Act::FullList) { return !busy; }
-            return a.is_some_and(|a| shown.as_ref().is_some_and(|i| i.acts.contains(a)) && (!busy || matches!(a, Act::Reveal | Act::Settings | Act::Known)));
+            return a.is_some_and(|a| shown.as_ref().is_some_and(|i| i.offers(*a)) && (!busy || matches!(a, Act::Reveal | Act::Settings | Act::Known | Act::Forget)));
         }
         if action == Some(sel!(toggleApple:)) {
             m.setState(if self.ivars().apple.get() { NSControlStateValueOn } else { NSControlStateValueOff });
         }
+        if action == Some(sel!(fold:)) { m.setState(if self.ivars().unfolded.get() { NSControlStateValueOn } else { NSControlStateValueOff }); }
         if action == Some(sel!(checkForUpdates:)) { return !BUSY.load(Ordering::SeqCst); }
         if action == Some(sel!(knowAll:)) { return !self.ivars().history.borrow().arrivals().is_empty(); }
         true
@@ -322,7 +372,41 @@ impl Controller {
         let content = NSView::new(mtm);
         let table_scroll = scroller(&table, mtm);
         table_scroll.setHasHorizontalScroller(true);
-        pin(&table_scroll, &content, 0.0);
+        let bar_of = |text: &NSTextField, b: &NSButton| {
+            let s = NSStackView::new(mtm);
+            s.setSpacing(8.0);
+            s.setEdgeInsets(NSEdgeInsets { top: 7.0, left: 16.0, bottom: 7.0, right: 12.0 });
+            text.setSelectable(false);
+            text.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
+            text.setContentCompressionResistancePriority_forOrientation(200.0, NSLayoutConstraintOrientation::Horizontal);
+            b.setControlSize(NSControlSize::Small);
+            s.addArrangedSubview(text);
+            s.addArrangedSubview(b);
+            s
+        };
+        let small = NSFont::systemFontOfSize(NSFont::smallSystemFontSize());
+        let get = unsafe { NSButton::buttonWithTitle_target_action(&ns(Act::FullList.title()), Some(self), Some(sel!(act:)), mtm) };
+        get.setTag(Act::ALL.iter().position(|x| *x == Act::FullList).unwrap_or(99) as NSInteger);
+        get.setToolTip(Some(&ns(Act::FullList.help())));
+        let banner = bar_of(&label("Ordinary apps that open at login are missing from this list. macOS only shows them after you approve it once.", &small, &NSColor::labelColor(), mtm), &get);
+        let count = label("", &small, &NSColor::secondaryLabelColor(), mtm);
+        let fold = unsafe { NSButton::buttonWithTitle_target_action(&ns("Show"), Some(self), Some(sel!(fold:)), mtm) };
+        let foot = bar_of(&count, &fold);
+        // Hidden bars take no room in a stack.
+        let column = stack(mtm, 0.0);
+        column.setTranslatesAutoresizingMaskIntoConstraints(false);
+        content.addSubview(&column);
+        for v in [&*banner as &NSView, &*table_scroll, &*foot] {
+            column.addArrangedSubview(v);
+            v.widthAnchor().constraintEqualToAnchor(&column.widthAnchor()).setActive(true);
+        }
+        table_scroll.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Vertical);
+        NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&[
+            column.leadingAnchor().constraintEqualToAnchor(&content.leadingAnchor()),
+            column.trailingAnchor().constraintEqualToAnchor(&content.trailingAnchor()),
+            column.topAnchor().constraintEqualToAnchor(&content.safeAreaLayoutGuide().topAnchor()),
+            column.bottomAnchor().constraintEqualToAnchor(&content.bottomAnchor()),
+        ]));
         let empty = label("", &NSFont::systemFontOfSize(13.0), &NSColor::secondaryLabelColor(), mtm);
         empty.setAlignment(NSTextAlignment::Center);
         empty.setSelectable(false);
@@ -334,7 +418,7 @@ impl Controller {
             empty.widthAnchor().constraintLessThanOrEqualToConstant(320.0),
         ]));
 
-        let details = stack(mtm, 10.0);
+        let details = stack(mtm, 9.0);
         let detail_scroll = top_scroll(&details, 16.0, mtm);
 
         let split = NSSplitViewController::new(mtm);
@@ -344,7 +428,7 @@ impl Controller {
         let middle = NSSplitViewItem::splitViewItemWithViewController(&controller_for(&content, mtm));
         middle.setMinimumThickness(420.0);
         let right = NSSplitViewItem::inspectorWithViewController(&controller_for(&detail_scroll, mtm));
-        right.setMinimumThickness(270.0);
+        right.setMinimumThickness(300.0);
         right.setMaximumThickness(420.0);
         for i in [&left, &middle, &right] { split.addSplitViewItem(i); }
 
@@ -369,7 +453,7 @@ impl Controller {
         menu.setDelegate(Some(ProtocolObject::from_ref(self)));
         status.setMenu(Some(&menu));
 
-        let _ = self.ivars().views.set(Views { window, sidebar, table, details, empty, status });
+        let _ = self.ivars().views.set(Views { window, sidebar, table, details, empty, status, banner, foot, count, fold });
         let v = self.ivars().views.get().expect("just set");
         unsafe {
             for t in [&v.sidebar, &v.table] {
@@ -377,21 +461,30 @@ impl Controller {
                 t.setDelegate(Some(ProtocolObject::from_ref(self)));
             }
         }
-        v.table.setSortDescriptors(&NSArray::from_retained_slice(&[NSSortDescriptor::sortDescriptorWithKey_ascending(Some(&ns("memory")), false)]));
+        v.table.setSortDescriptors(&NSArray::from_retained_slice(&[NSSortDescriptor::sortDescriptorWithKey_ascending(Some(&ns("verdict")), true)]));
         v.sidebar.reloadData();
         v.sidebar.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(0), false);
         self.go(Section::Running);
         self.update_status();
-        self.show_window();
+        // Opened by macOS at login: watch from the menu bar without getting in the way.
+        if notice::opened_at_login() { NSApplication::sharedApplication(mtm).setActivationPolicy(NSApplicationActivationPolicy::Accessory); } else { self.show_window(); }
         self.fit_columns(v);
         if let Some(p) = self.ivars().history.borrow_mut().load_problem.take() { on_main(move |c| c.tell("History was reset", &p)); }
         *FULL.lock().unwrap() = self.ivars().history.borrow().full().map(|f| f.1.clone()).unwrap_or_default();
         start_watching();
+        notice::listen();
+        #[cfg(debug_assertions)]
+        if std::env::var_os("LC_QUIET").is_some() { return rehearse(); }
+        if notice::wanted() { notice::ask(); }
         #[cfg(debug_assertions)]
         rehearse();
     }
 
     fn show_window(&self) {
+        // Debug builds can stay behind other windows, so a rehearsal doesn't interrupt anyone.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("LC_QUIET").is_some() { if let Some(v) = self.ivars().views.get() { v.window.orderBack(None); } return; }
+        NSApplication::sharedApplication(self.mtm()).setActivationPolicy(NSApplicationActivationPolicy::Regular);
         if let Some(v) = self.ivars().views.get() { v.window.makeKeyAndOrderFront(None); }
         #[allow(deprecated)]
         NSApplication::sharedApplication(self.mtm()).activateIgnoringOtherApps(true);
@@ -419,7 +512,12 @@ impl Controller {
         self.add_act(&m, Act::TurnOn, "");
         self.add_act(&m, Act::Settings, "");
         m.addItem(&NSMenuItem::separatorItem(mtm));
+        self.add_act(&m, Act::Online, "");
+        self.add_act(&m, Act::Ask, "");
+        self.add_act(&m, Act::Identify, "");
+        m.addItem(&NSMenuItem::separatorItem(mtm));
         self.add_act(&m, Act::Known, "k");
+        self.add_act(&m, Act::Forget, "");
         self.add_act(&m, Act::Reveal, "o").setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Shift);
         m.addItem(&NSMenuItem::separatorItem(mtm));
         self.add_act(&m, Act::PutBack, "");
@@ -440,6 +538,8 @@ impl Controller {
         let m = sub("Login Control");
         self.add(&m, "About Login Control", Some(sel!(orderFrontStandardAboutPanel:)), "", false);
         self.add(&m, "Check for Updates…", Some(sel!(checkForUpdates:)), "", true);
+        line(&m);
+        self.add(&m, "Settings…", Some(sel!(openSettings:)), ",", true);
         line(&m);
         self.add(&m, "Hide Login Control", Some(sel!(hide:)), "h", false);
         self.add(&m, "Hide Others", Some(sel!(hideOtherApplications:)), "h", false).setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Option);
@@ -462,7 +562,8 @@ impl Controller {
         self.add(&m, "Check Again", Some(sel!(rescan:)), "r", true);
         self.add_act(&m, Act::FullList, "");
         self.add(&m, "Show Parts of macOS", Some(sel!(toggleApple:)), "", true);
-        self.add(&m, "I Recognise Everything New", Some(sel!(knowAll:)), "", true);
+        self.add(&m, "I Know Everything New", Some(sel!(knowAll:)), "", true);
+        self.add(&m, "Show Trusted and Known", Some(sel!(fold:)), "", true);
         line(&m);
         self.add(&m, "Toggle Sidebar", Some(sel!(toggleSidebar:)), "s", false).setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Control);
         self.add(&m, "Toggle Inspector", Some(sel!(toggleInspector:)), "i", false).setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Control);
@@ -605,10 +706,16 @@ impl Controller {
 
         let total = rows.len();
         let memory: u64 = rows.iter().filter_map(|r| r.memory).sum();
+        let tucked = rows.iter().filter(|r| r.tucked).count();
+        let open = iv.unfolded.get() || !iv.search.borrow().is_empty();
+        if !open { rows.retain(|r| !r.tucked); }
+        v.foot.setHidden(tucked == 0 || !iv.search.borrow().is_empty());
+        v.count.setStringValue(&ns(&format!("{} trusted or known to you", view::count(tucked, "item"))));
+        v.fold.setTitle(&ns(if open { "Hide" } else { "Show" }));
+        v.banner.setHidden(s != Section::Startup || iv.history.borrow().full().is_some() || !iv.scanned.get());
         let mut sub = view::count(total, "item");
         if s == Section::Running { sub += &format!(", {} of memory", view::bytes(memory)); }
-        if s == Section::Startup && iv.history.borrow().full().is_none() { sub += ", Open at Login list not loaded"; }
-        let hint = if total > 0 { String::new() } else if !iv.scanned.get() { sub = "Checking…".into(); "Looking at what runs on this Mac…".into() }
+        let hint = if !rows.is_empty() { String::new() } else if total > 0 { "Nothing needs your attention here.".into() } else if !iv.scanned.get() { sub = "Checking…".into(); "Looking at what runs on this Mac…".into() }
             else if !iv.search.borrow().is_empty() { "No matches".into() }
             else { match s {
                 Section::New => format!("Nothing new.\nWatching since {}. Anything that shows up later appears here.", iv.history.borrow().began().map(|b| date_text(b as i64)).unwrap_or_default()),
@@ -636,44 +743,313 @@ impl Controller {
         let Some(v) = self.ivars().views.get() else { return };
         let iv = self.ivars();
         let id = iv.selected.borrow().clone();
-        let new = match id {
-            Some(id) => view::info(&iv.data.borrow(), &iv.history.borrow(), &id, &date_text),
+        let mut new = match &id {
+            Some(id) => {
+                self.look_at(id);
+                let x = iv.insights.borrow();
+                view::info(&iv.data.borrow(), &iv.history.borrow(), id, x.get(id).map(|x| &x.0), &date_text)
+            }
             None if iv.section.get() == Section::Startup => Some(view::full_list_info(&iv.history.borrow(), &date_text)),
             None => None,
         };
+        if let (Some(i), Some((at, on))) = (&mut new, &*iv.flipped.borrow()) {
+            if id.as_ref() == Some(at) && let Some(s) = &mut i.login { (s.on, s.usable, s.caption) = (*on, false, "Working…".into()); }
+        }
         // Rebuilding on every refresh would fight with someone selecting text or using the buttons.
         if *iv.shown.borrow() == new && !v.details.arrangedSubviews().is_empty() { return; }
         let mtm = self.mtm();
         for s in v.details.arrangedSubviews().to_vec() { s.removeFromSuperview(); }
         let small = NSFont::systemFontOfSize(NSFont::smallSystemFontSize());
-        let normal = NSFont::systemFontOfSize(NSFont::systemFontSize());
+        let normal = NSFont::systemFontOfSize(12.0);
         let (first, second) = (NSColor::labelColor(), NSColor::secondaryLabelColor());
-        let put = |s: &NSStackView, view: &NSView| s.addArrangedSubview(view);
+        let put = |view: &NSView| {
+            v.details.addArrangedSubview(view);
+            view.widthAnchor().constraintLessThanOrEqualToAnchor(&v.details.widthAnchor()).setActive(true);
+        };
+        let line = || {
+            let b = NSBox::new(mtm);
+            b.setBoxType(NSBoxType::Separator);
+            v.details.addArrangedSubview(&b);
+            b.widthAnchor().constraintEqualToAnchor(&v.details.widthAnchor()).setActive(true);
+        };
         match &new {
-            None => put(&v.details, &label("Select something to see what it is and what you can do with it.", &normal, &second, mtm)),
+            None => put(&label("Select something to see what it is and what you can do with it.", &normal, &second, mtm)),
             Some(i) => {
-                put(&v.details, &label(&i.title, &NSFont::boldSystemFontOfSize(17.0), &first, mtm));
-                for (k, t) in &i.facts {
+                put(&label(&i.title, &NSFont::boldSystemFontOfSize(16.0), &first, mtm));
+                if let Some((verdict, why)) = &i.verdict {
+                    let (symbol, word, color) = match verdict {
+                        Verdict::Trusted => ("checkmark.shield.fill", "Trusted", NSColor::systemGreenColor()),
+                        Verdict::Unknown => ("questionmark.circle.fill", "Unknown", NSColor::systemOrangeColor()),
+                        Verdict::Suspicious => ("exclamationmark.triangle.fill", "Suspicious", NSColor::systemRedColor()),
+                    };
+                    let row = NSStackView::new(mtm);
+                    row.setSpacing(5.0);
+                    if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(symbol), None) {
+                        let iv = NSImageView::imageViewWithImage(&img, mtm);
+                        iv.setContentTintColor(Some(&color));
+                        row.addArrangedSubview(&iv);
+                    }
+                    row.addArrangedSubview(&label(word, &NSFont::boldSystemFontOfSize(13.0), &first, mtm));
+                    row.setToolTip(Some(&ns("An opinion based on the checks below. No app can prove that another one is safe.")));
                     let pair = stack(mtm, 1.0);
-                    put(&pair, &label(k, &small, &second, mtm));
-                    // Long paths have no spaces, so allow a break after each slash.
-                    let t = if t.contains('/') { t.replace('/', "/\u{200B}") } else { t.clone() };
-                    put(&pair, &label(&t, &normal, &first, mtm));
-                    put(&v.details, &pair);
+                    pair.addArrangedSubview(&row);
+                    pair.addArrangedSubview(&label(why, &small, &second, mtm));
+                    put(&pair);
+                } else if id.is_some() && *iv.looking.borrow() == id { put(&label("Checking…", &small, &second, mtm)); }
+                if !i.about.is_empty() { put(&label(&i.about, &normal, &first, mtm)); }
+                if !i.note.is_empty() { put(&label(&i.note, &normal, &second, mtm)); }
+
+                if let Some(s) = &i.login {
+                    line();
+                    let row = NSStackView::new(mtm);
+                    row.setSpacing(8.0);
+                    let sw = NSSwitch::new(mtm);
+                    sw.setControlSize(NSControlSize::Small);
+                    sw.setState(if s.on { NSControlStateValueOn } else { NSControlStateValueOff });
+                    sw.setEnabled(s.usable && !BUSY.load(Ordering::SeqCst));
+                    unsafe { sw.setTarget(Some(self)); sw.setAction(Some(sel!(loginSwitch:))); }
+                    sw.setAccessibilityLabel(Some(&ns("Open at login")));
+                    row.addArrangedSubview(&label("Open at login", &NSFont::systemFontOfSize(13.0), &first, mtm));
+                    row.addArrangedSubview(&sw);
+                    let pair = stack(mtm, 1.0);
+                    pair.addArrangedSubview(&row);
+                    pair.addArrangedSubview(&label(&s.caption, &small, &second, mtm));
+                    put(&pair);
                 }
-                if !i.note.is_empty() { put(&v.details, &label(&i.note, &normal, &second, mtm)); }
-                for a in &i.acts {
-                    let b = unsafe { NSButton::buttonWithTitle_target_action(&ns(a.title()), Some(self), Some(sel!(act:)), mtm) };
-                    b.setTag(Act::ALL.iter().position(|x| x == a).unwrap_or(99) as NSInteger);
-                    if matches!(a, Act::Force | Act::Uninstall) { b.setHasDestructiveAction(true); }
-                    let pair = stack(mtm, 2.0);
-                    put(&pair, &b);
-                    if !a.help().is_empty() { put(&pair, &label(a.help(), &small, &second, mtm)); }
-                    put(&v.details, &pair);
+                if !i.run.is_empty() {
+                    let pair = stack(mtm, 3.0);
+                    pair.addArrangedSubview(&self.buttons(&i.run, i.running));
+                    pair.addArrangedSubview(&label(&i.run_note, &small, &second, mtm));
+                    put(&pair);
                 }
+
+                if !i.facts.is_empty() {
+                    line();
+                    let grid = NSGridView::gridViewWithNumberOfColumns_rows(2, 0, mtm);
+                    grid.setRowSpacing(3.0);
+                    grid.setColumnSpacing(8.0);
+                    grid.setRowAlignment(NSGridRowAlignment::FirstBaseline);
+                    for f in &i.facts {
+                        let color = match f.tone { Tone::Plain | Tone::Good => first.clone(), Tone::Dim => second.clone(), Tone::Warn => NSColor::systemOrangeColor(), Tone::Bad => NSColor::systemRedColor() };
+                        // Long paths have no spaces, so allow a break after each slash.
+                        let t = if f.value.contains('/') { f.value.replace('/', "/\u{200B}") } else { f.value.clone() };
+                        let (k, t) = (label(f.label, &small, &second, mtm), label(&t, &small, &color, mtm));
+                        k.setSelectable(false);
+                        if !f.tip.is_empty() { k.setToolTip(Some(&ns(&f.tip))); t.setToolTip(Some(&ns(&f.tip))); t.setAccessibilityHelp(Some(&ns(&f.tip))); }
+                        grid.addRowWithViews(&NSArray::from_retained_slice(&[k.into_super().into_super(), t.into_super().into_super()]));
+                    }
+                    grid.columnAtIndex(0).setWidth(78.0);
+                    v.details.addArrangedSubview(&grid);
+                    grid.widthAnchor().constraintEqualToAnchor(&v.details.widthAnchor()).setActive(true);
+                }
+                if !i.advice.is_empty() {
+                    let pair = stack(mtm, 1.0);
+                    pair.addArrangedSubview(&label("Claude’s view", &small, &second, mtm));
+                    pair.addArrangedSubview(&label(&i.advice, &normal, &first, mtm));
+                    put(&pair);
+                }
+                if !i.acts.is_empty() { put(&self.buttons(&i.acts, true)); }
+                if !i.remove.is_empty() { line(); put(&self.buttons(&i.remove, true)); }
             }
         }
         *iv.shown.borrow_mut() = new;
+    }
+
+    /// Small buttons side by side, continuing on a new row when they don't fit.
+    fn buttons(&self, acts: &[Act], enabled: bool) -> Retained<NSStackView> {
+        let mtm = self.mtm();
+        let all = stack(mtm, 6.0);
+        let mut room = 0.0;
+        let mut row: Option<Retained<NSStackView>> = None;
+        for a in acts {
+            let b = unsafe { NSButton::buttonWithTitle_target_action(&ns(a.title()), Some(self), Some(sel!(act:)), mtm) };
+            b.setControlSize(NSControlSize::Small);
+            b.setFont(Some(&NSFont::systemFontOfSize(NSFont::smallSystemFontSize())));
+            b.setTag(Act::ALL.iter().position(|x| x == a).unwrap_or(99) as NSInteger);
+            b.setEnabled(enabled);
+            b.setToolTip(Some(&ns(a.help())));
+            if matches!(a, Act::Force | Act::Uninstall) { b.setHasDestructiveAction(true); }
+            let w = b.fittingSize().width + 6.0;
+            if row.is_none() || room < w {
+                let r = NSStackView::new(mtm);
+                r.setSpacing(6.0);
+                all.addArrangedSubview(&r);
+                (row, room) = (Some(r), 268.0);
+            }
+            room -= w;
+            if let Some(r) = &row { r.addArrangedSubview(&b); }
+        }
+        all
+    }
+
+    /// Runs the checks that stay on this Mac, away from the main thread. Connections change, so a result is refreshed now and then.
+    fn look_at(&self, id: &str) {
+        let iv = self.ivars();
+        if iv.looking.borrow().is_some() || iv.insights.borrow().get(id).is_some_and(|x| x.1.elapsed() < Duration::from_secs(30)) { return; }
+        let Some(s) = view::subject(&iv.data.borrow(), id) else { return };
+        let id = id.to_string();
+        *iv.looking.borrow_mut() = Some(id.clone());
+        std::thread::spawn(move || {
+            let local = insight::look(&s, &home());
+            let checks = insight::saved(&s.path).unwrap_or_default();
+            let path = s.path.clone();
+            let quick = insight::quick(&path);
+            on_main(move |c| {
+                c.ivars().data.borrow_mut().facts.insert(path, quick);
+                let mut all = c.ivars().insights.borrow_mut();
+                let advice = all.get(&id).and_then(|x| x.0.advice.clone());
+                all.insert(id, (Insight { local, checks, advice }, Instant::now()));
+                drop(all);
+                *c.ivars().looking.borrow_mut() = None;
+                c.reload();
+            });
+        });
+    }
+    /// Makes the next refresh look again.
+    fn look_again(&self, id: &str) {
+        if let Some(x) = self.ivars().insights.borrow_mut().get_mut(id) { if let Some(t) = Instant::now().checked_sub(Duration::from_secs(60)) { x.1 = t; } }
+        self.refresh_details();
+    }
+
+    fn flip_login(&self, on: bool) {
+        let Some(id) = self.ivars().selected.borrow().clone() else { return };
+        *self.ivars().flipped.borrow_mut() = Some((id, on));
+        self.perform(if on { Act::TurnOn } else { Act::TurnOff });
+        self.refresh_details();
+    }
+
+    // MARK: Going online, only after a click
+
+    fn check_online(&self, id: String, s: Subject) {
+        let go = move || {
+            let (id, s, scan) = (id.clone(), s.clone(), has_key(Key::VirusTotal));
+            begin(move || {
+                let servers = insight::look(&s, &home()).servers;
+                let problems = online::check(&s.path, &servers, &home(), actions::now(), scan);
+                on_main(move |c| {
+                    c.look_again(&id);
+                    if !problems.is_empty() { c.tell("Some checks didn’t work", &problems.join("\n")); }
+                });
+            });
+        };
+        let d = NSUserDefaults::standardUserDefaults();
+        if d.boolForKey(&ns("OnlineAgreed")) { return go(); }
+        let a = self.alert("Check this online?", "This happens only when you click Check Online:\n\n• Homebrew’s public list of Mac apps is downloaded once a week. Nobody learns which app you look up.\n\n• The addresses of the servers this app is connected to go to rdap.org and the public internet registries, which say who runs them.\n\n• If you added a VirusTotal key, the app’s fingerprint goes to VirusTotal. The app itself is never uploaded.", Some(("Check Online", false)));
+        self.sheet(&a, move || { NSUserDefaults::standardUserDefaults().setBool_forKey(true, &ns("OnlineAgreed")); go(); });
+    }
+
+    fn ask_claude(&self, id: String) {
+        if !has_key(Key::Claude) {
+            let a = self.alert("Add your Claude key first", "Ask Claude uses your own key from the Claude Console. Each question costs a few cents at most.", Some(("Open Settings", false)));
+            return self.sheet(&a, || on_main(|c| c.show_settings()));
+        }
+        let Some(text) = self.ivars().shown.borrow().as_ref().map(|i| i.findings(&home())) else { return };
+        let mtm = self.mtm();
+        let list = stack(mtm, 0.0);
+        list.addArrangedSubview(&label(&text, &NSFont::systemFontOfSize(NSFont::smallSystemFontSize()), &NSColor::labelColor(), mtm));
+        let scroll = top_scroll(&list, 10.0, mtm);
+        scroll.setBorderType(NSBorderType::BezelBorder);
+        scroll.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(440.0, 200.0)));
+        let a = self.alert("Send this to Claude?", "Exactly this goes to Anthropic with your key. Claude can be wrong, and nothing is changed on your Mac.", Some(("Ask Claude", false)));
+        a.setAccessoryView(Some(&scroll));
+        self.sheet(&a, move || {
+            let (id, text) = (id.clone(), text.clone());
+            begin(move || {
+                let r = online::ask(&text);
+                on_main(move |c| match r {
+                    Ok(advice) => {
+                        if let Some(x) = c.ivars().insights.borrow_mut().get_mut(&id) { x.0.advice = Some(advice); }
+                        c.refresh_details();
+                    }
+                    Err(e) => c.tell("Claude didn’t answer", &e),
+                });
+            });
+        });
+    }
+
+    // MARK: Settings
+
+    fn show_settings(&self) {
+        let mtm = self.mtm();
+        let w = self.ivars().settings.get_or_init(|| {
+            let (normal, small) = (NSFont::systemFontOfSize(13.0), NSFont::systemFontOfSize(NSFont::smallSystemFontSize()));
+            let (first, second) = (NSColor::labelColor(), NSColor::secondaryLabelColor());
+            let all = stack(mtm, 6.0);
+            let mut rows = vec![];
+            let check = |title: &str, action: Sel| unsafe { NSButton::checkboxWithTitle_target_action(&ns(title), Some(self), Some(action), mtm) };
+            let login = check("Open Login Control at login", sel!(openAtLogin:));
+            let login_note = label("", &small, &second, mtm);
+            let notify = check("Notify me when something new appears", sel!(notify:));
+            let notify_note = label("For anything new that starts by itself, that nobody vouches for, or that changed. You can Keep, Stop or Remove it right there. macOS asks once whether to allow notifications.", &small, &second, mtm);
+            for v in [&*login as &NSView, &*login_note, &*notify, &*notify_note] { all.addArrangedSubview(v); }
+            for n in [&login_note, &notify_note] { all.setCustomSpacing_afterView(18.0, n); }
+            let button = |title: &str, action: Sel, tag: usize| {
+                let b = unsafe { NSButton::buttonWithTitle_target_action(&ns(title), Some(self), Some(action), mtm) };
+                b.setTag(tag as NSInteger);
+                b
+            };
+            for (n, (k, title, text)) in [(Key::VirusTotal, "VirusTotal key", "Optional and free for personal use. Check Online then asks VirusTotal whether virus scanners know the app’s fingerprint."),
+                                          (Key::Claude, "Claude key", "Optional, and billed to your Claude Console account. Used only when you choose Ask Claude.")].into_iter().enumerate() {
+                let field = NSSecureTextField::new(mtm);
+                field.widthAnchor().constraintEqualToConstant(250.0).setActive(true);
+                field.setAccessibilityLabel(Some(&ns(title)));
+                let save = button("Save", sel!(keyButton:), n);
+                let row = NSStackView::new(mtm);
+                row.setSpacing(8.0);
+                for v in [&**field as &NSView, &**save, &**button("Get a Key", sel!(getKey:), n)] { row.addArrangedSubview(v); }
+                all.addArrangedSubview(&label(title, &normal, &first, mtm));
+                all.addArrangedSubview(&row);
+                let l = label(text, &small, &second, mtm);
+                all.addArrangedSubview(&l);
+                all.setCustomSpacing_afterView(18.0, &l);
+                rows.push((k, field, save));
+            }
+            all.addArrangedSubview(&label("Full Disk Access", &normal, &first, mtm));
+            let disk = label("", &small, &second, mtm);
+            all.addArrangedSubview(&disk);
+            all.addArrangedSubview(&button("Open Privacy & Security", sel!(diskAccess:), 0));
+            let content = NSView::new(mtm);
+            pin(&all, &content, 20.0);
+            content.widthAnchor().constraintEqualToConstant(470.0).setActive(true);
+            let window = unsafe { NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(470.0, 470.0)),
+                NSWindowStyleMask::Titled | NSWindowStyleMask::Closable, NSBackingStoreType::Buffered, false) };
+            unsafe { window.setReleasedWhenClosed(false) };
+            window.setTitle(&ns("Login Control Settings"));
+            window.setContentView(Some(&content));
+            window.center();
+            SettingsWindow { login, login_note, notify, window, rows, disk }
+        });
+        self.fill_settings();
+        #[cfg(debug_assertions)]
+        if std::env::var_os("LC_QUIET").is_some() { return w.window.orderBack(None); }
+        w.window.makeKeyAndOrderFront(None);
+    }
+    fn fill_settings(&self) {
+        let Some(w) = self.ivars().settings.get() else { return };
+        let state = |on| if on { NSControlStateValueOn } else { NSControlStateValueOff };
+        w.login.setState(state(notice::opens_at_login()));
+        w.notify.setState(state(notice::wanted()));
+        w.login_note.setStringValue(&ns(if notice::needs_approval() { "macOS has this switched off. Turn on Login Control in System Settings, Login Items & Extensions." }
+            else { "It waits in the menu bar without opening a window, and keeps watching. While it’s closed, new arrivals go unnoticed until you open it." }));
+        for (k, field, b) in &w.rows {
+            let has = has_key(*k);
+            field.setStringValue(&ns(""));
+            field.setEnabled(!has);
+            field.setPlaceholderString(Some(&ns(if has { "Saved in your keychain" } else { "Paste your key" })));
+            b.setTitle(&ns(if has { "Remove" } else { "Save" }));
+        }
+        w.disk.setStringValue(&ns(if insight::has_full_disk_access() { "On. The panel shows which permissions you gave each app." }
+            else { "Off. Turn it on to see which apps may use your camera, microphone, screen, keystrokes and files. Login Control only reads that list. After an update you may have to turn it on again." }));
+    }
+    fn save_or_remove_key(&self, n: usize) {
+        let Some((k, field, _)) = self.ivars().settings.get().and_then(|w| w.rows.get(n)) else { return };
+        let r = if has_key(*k) { let _ = k.remove(); set_has_key(*k, false); Ok(()) } else {
+            let t = field.stringValue().to_string();
+            if t.trim().is_empty() { return; }
+            k.save(t.trim()).map(|()| set_has_key(*k, true))
+        };
+        if let Err(e) = r { self.tell("The key wasn’t saved", &e); }
+        self.fill_settings();
     }
 
     fn know(&self, ids: &[String]) {
@@ -681,6 +1057,109 @@ impl Controller {
         self.saved(r);
         self.after_history();
     }
+    /// Tucks a program away, or brings it back, everywhere it shows up.
+    fn set_familiar(&self, id: &str, on: bool) {
+        let iv = self.ivars();
+        let ids = iv.data.borrow().same(id);
+        if on { let r = iv.history.borrow_mut().mark_known(&ids); self.saved(r); }
+        for i in &ids {
+            // Judged after marking, because an accepted change is no longer a reason.
+            let why = if on { iv.data.borrow().verdict(&iv.history.borrow(), i).filter(|v| v.0 != Verdict::Trusted).map(|v| v.1) } else { None };
+            let r = iv.history.borrow_mut().set_familiar(i, why);
+            self.saved(r);
+        }
+        self.after_history();
+    }
+
+    // MARK: Notifications
+
+    /// Acts on a button in a notification. Removing only opens the list of files, like it does in the window.
+    pub(crate) fn answer(&self, a: Answer, id: String) {
+        if !self.ivars().scanned.get() { *self.ivars().waiting.borrow_mut() = Some((a, id)); return; }
+        let running = { let d = self.ivars().data.borrow(); d.groups.iter().any(|g| g.id == id) || d.items.iter().find(|i| i.id == id).is_some_and(|i| d.running(i).is_some()) };
+        match a {
+            Answer::Keep => self.set_familiar(&id, true),
+            Answer::Stop if running => self.perform_on(Act::Stop, id),
+            _ => {
+                self.show_window();
+                self.select(&id);
+                if a == Answer::Remove { self.perform_on(Act::Uninstall, id); }
+            }
+        }
+    }
+    fn select(&self, id: &str) {
+        let Some(v) = self.ivars().views.get() else { return };
+        let s = if self.ivars().history.borrow().is_new(id) { Section::New } else if self.ivars().data.borrow().items.iter().any(|i| i.id == id) { Section::Startup } else { Section::Running };
+        if let Some(n) = SECTIONS.iter().position(|x| x.0 == s) { v.sidebar.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(n), false); }
+        *self.ivars().selected.borrow_mut() = Some(id.to_string());
+        self.reload();
+    }
+    /// Says what arrived. A trusted app that was simply opened stays quiet and only shows in Just Appeared.
+    fn announce(&self, fresh: Vec<String>) {
+        if !notice::wanted() { return; }
+        let subjects: Vec<(String, Subject)> = { let d = self.ivars().data.borrow(); fresh.iter().filter_map(|i| Some((i.clone(), view::subject(&d, i)?))).collect() };
+        std::thread::spawn(move || {
+            let facts: Vec<_> = subjects.iter().map(|(_, s)| (s.path.clone(), insight::quick(&s.path))).collect();
+            on_main(move |c| {
+                c.ivars().data.borrow_mut().facts.extend(facts);
+                let list = c.worth_telling(&subjects);
+                #[cfg(debug_assertions)]
+                for n in &list { println!("notice {n:?}"); }
+                if list.len() > 3 {
+                    let names: Vec<_> = list.iter().take(4).map(|n| n.1.clone()).collect();
+                    notice::show(&list[0].0, &format!("{} new things in the background", list.len()), &format!("{} and others. Open Login Control to look at them.", names.join(", ")), false);
+                } else { for (id, name, text) in &list { notice::show(id, name, text, true); } }
+                c.reload();
+            });
+        });
+    }
+    fn worth_telling(&self, subjects: &[(String, Subject)]) -> Vec<(String, String, String)> {
+        let (d, h) = (self.ivars().data.borrow(), self.ivars().history.borrow());
+        let mut told: Vec<&str> = vec![];
+        let mut out = vec![];
+        // Something that starts by itself says more than the same program running, so it goes first.
+        for startup in [true, false] {
+            for (id, s) in subjects {
+                let item = d.items.iter().find(|i| i.id == *id);
+                if item.is_some() != startup || item.is_some_and(|i| i.kind == Kind::Leftover) || told.contains(&s.path.as_str()) || !h.is_new(id) { continue; }
+                let Some((v, why)) = d.verdict(&h, id) else { continue };
+                let changed = h.changed(id);
+                if !startup && changed.is_none() && v == Verdict::Trusted { continue; }
+                let name = item.map(|i| i.name.clone()).or_else(|| d.groups.iter().find(|g| g.id == *id).map(|g| g.name.clone())).unwrap_or_default();
+                let what = if changed.is_some() { "Changed" } else if startup { "Now starts by itself" } else { "Running for the first time" };
+                told.push(&s.path);
+                out.push((id.clone(), name, format!("{what}. {v:?}: {}", why.chars().next().map(|f| f.to_lowercase().collect::<String>() + &why[f.len_utf8()..]).unwrap_or_default())));
+            }
+        }
+        out
+    }
+
+    /// Works out a verdict for every row, a few programs at a time.
+    fn judge_all(&self) {
+        static JUDGING: AtomicBool = AtomicBool::new(false);
+        let paths: Vec<String> = {
+            let d = self.ivars().data.borrow();
+            let mut p: Vec<String> = d.groups.iter().map(|g| &g.id).chain(d.items.iter().map(|i| &i.id)).filter_map(|id| Some(view::subject(&d, id)?.path)).collect();
+            p.sort();
+            p.dedup();
+            p
+        };
+        if JUDGING.swap(true, Ordering::SeqCst) { return; }
+        std::thread::spawn(move || {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|s| for _ in 0..4 {
+                s.spawn(|| while let Some(p) = paths.get(next.fetch_add(1, Ordering::SeqCst)) {
+                    let (p, q) = (p.clone(), insight::quick(p));
+                    on_main(move |c| {
+                        let mut d = c.ivars().data.borrow_mut();
+                        if d.facts.get(&p) != Some(&q) { d.facts.insert(p, q); drop(d); c.reload(); }
+                    });
+                });
+            });
+            JUDGING.store(false, Ordering::SeqCst);
+        });
+    }
+
     fn after_history(&self) {
         self.update_status();
         if let Some(v) = self.ivars().views.get() {
@@ -744,7 +1223,7 @@ impl Controller {
     fn offer_update(&self, r: update::Release) {
         // Long notes would push the buttons off the screen.
         let notes: String = r.notes.chars().take(600).collect();
-        let text = format!("You have {}. This downloads {} from GitHub and reopens Login Control. The old version goes to the Trash.\n\n{notes}", update::VERSION, view::bytes(r.size));
+        let text = format!("You have {}. This downloads {} from GitHub and reopens Login Control. The old version is kept in case you need it.\n\n{notes}", update::VERSION, view::bytes(r.size));
         let a = self.alert(&format!("Login Control {} is available", r.version), text.trim(), Some(("Install and Reopen", false)));
         self.sheet(&a, move || {
             let r = r.clone();
@@ -764,20 +1243,34 @@ impl Controller {
     // MARK: Doing things
 
     fn perform(&self, a: Act) {
+        let id = self.ivars().selected.borrow().clone().unwrap_or_default();
+        self.perform_on(a, id);
+    }
+    fn perform_on(&self, a: Act, id: String) {
         let iv = self.ivars();
-        let id = iv.selected.borrow().clone().unwrap_or_default();
         let group = iv.data.borrow().groups.iter().find(|g| g.id == id).cloned();
         let item = iv.data.borrow().items.iter().find(|i| i.id == id).cloned();
+        // Stopping something in Starts at Login means stopping whatever it started.
+        let running = group.clone().or_else(|| { let d = iv.data.borrow(); item.as_ref().and_then(|i| d.running(i).cloned()) });
         match a {
+            Act::Online => if let Some(s) = view::subject(&iv.data.borrow(), &id) { self.check_online(id, s) },
+            Act::Ask => self.ask_claude(id),
+            Act::Identify => if let Some(s) = view::subject(&iv.data.borrow(), &id) {
+                begin(move || {
+                    let r = insight::read_as_admin(&s.path);
+                    on_main(move |c| { if let Err(e) = r { c.tell("Its maker couldn’t be read", &e); } c.look_again(&id); });
+                });
+            },
             Act::Reveal => {
                 if let Some(p) = iv.shown.borrow().as_ref().and_then(|i| i.path.clone()) {
                     NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[NSURL::fileURLWithPath(&ns(&p))]));
                 }
             }
             Act::Settings => {
-                if let Some(u) = NSURL::URLWithString(&ns("x-apple.systempreferences:com.apple.LoginItems-Settings.extension")) { NSWorkspace::sharedWorkspace().openURL(&u); }
+                open_url("x-apple.systempreferences:com.apple.LoginItems-Settings.extension");
             }
-            Act::Known => self.know(&[id]),
+            Act::Known => self.set_familiar(&id, true),
+            Act::Forget => self.set_familiar(&id, false),
             Act::FullList => begin(|| {
                 #[cfg(debug_assertions)]
                 let r = std::env::var("LC_BTM").map(|f| Ok(startup::parse_btm(&std::fs::read_to_string(f).unwrap_or_default(), 501, &home())))
@@ -795,28 +1288,52 @@ impl Controller {
                     Err(e) => c.tell("The full list didn’t load", &e),
                 });
             }),
-            Act::Stop => if let Some(g) = group { work(move || (actions::stop(&g, false), vec![])) },
-            Act::Resume => if let Some(g) = group { work(move || (actions::resume(&g), vec![])) },
-            Act::Pause => if let Some(g) = group {
+            Act::Stop => if let Some(g) = running { work(move || (actions::stop(&g, false), vec![])) },
+            Act::Resume => if let Some(g) = running { work(move || (actions::resume(&g), vec![])) },
+            Act::Pause => if let Some(g) = running {
                 let text = if g.runs_as_root() { "It has full system access. Pausing something like a VPN can cut off your internet until you resume it." }
                            else { "Its windows and menus will freeze until you resume it." };
                 let al = self.alert(&format!("Pause “{}”?", g.name), text, Some(("Pause", false)));
                 self.sheet(&al, move || { let g = g.clone(); work(move || (actions::pause(&g), vec![])) });
             },
-            Act::Force => if let Some(g) = group {
+            Act::Force => if let Some(g) = running {
                 let al = self.alert(&format!("Force “{}” to stop?", g.name), "Any unsaved work in it will be lost.", Some(("Force Stop", true)));
                 self.sheet(&al, move || { let g = g.clone(); work(move || (actions::stop(&g, true), vec![])) });
             },
-            Act::KeepOff => if let Some(g) = group {
-                let items: Vec<Item> = actions::switchable(&g, &iv.data.borrow().items).into_iter().cloned().collect();
+            Act::KeepOff => if let Some(g) = running {
+                let items: Vec<Item> = view::login_items(&iv.data.borrow(), &id).into_iter().filter(|i| i.enabled && view::can_switch(i)).cloned().collect();
                 work(move || {
                     let (mut p, off) = turn_all_off(&items);
                     p.extend(actions::stop(&g, false));
                     (p, off)
                 });
             },
-            Act::TurnOff => if let Some(i) = item { work(move || turn_all_off(&[i])) },
+            Act::TurnOff => {
+                let items: Vec<Item> = view::login_items(&iv.data.borrow(), &id).into_iter().filter(|i| i.enabled && view::can_switch(i)).cloned().collect();
+                work(move || turn_all_off(&items));
+            }
             Act::TurnOn => {
+                let items: Vec<Item> = view::login_items(&iv.data.borrow(), &id).into_iter().filter(|i| !i.enabled && view::can_switch(i)).cloned().collect();
+                if !items.is_empty() {
+                    // The saved entry knows best how it was set up. Something turned off elsewhere has none, so describe it from its item.
+                    let off = iv.history.borrow().turned_off().to_vec();
+                    let list: Vec<TurnedOff> = items.iter().map(|i| off.iter().find(|t| (t.label.is_some() && t.label == i.label) || (t.app.is_some() && i.kind == Kind::LoginApp && t.app == i.app)).cloned()
+                        .unwrap_or_else(|| actions::as_turned_off(i))).collect();
+                    return begin(move || {
+                        let results: Vec<_> = list.into_iter().map(|t| { let r = actions::turn_on(&t); (t, r) }).collect();
+                        on_main(move |c| {
+                            let mut problems = vec![];
+                            for (t, r) in results {
+                                match r {
+                                    Ok(()) => { let s = c.ivars().history.borrow_mut().drop_off(&t); c.saved(s); c.note_login(&t, true); }
+                                    Err(e) => problems.push(e),
+                                }
+                            }
+                            if !problems.is_empty() { c.tell("Couldn’t turn it on", &problems.join("\n")); }
+                            c.after_history();
+                        });
+                    });
+                }
                 let t = id.strip_prefix("off:").and_then(|n| iv.history.borrow().turned_off().get(n.parse::<usize>().ok()?).cloned());
                 if let Some(t) = t {
                     begin(move || {
@@ -907,6 +1424,8 @@ impl Controller {
 }
 
 // MARK: Worker threads
+
+fn open_url(u: &str) { if let Some(u) = NSURL::URLWithString(&ns(u)) { NSWorkspace::sharedWorkspace().openURL(&u); } }
 
 /// Runs one action at a time, away from the main thread, then checks the Mac again.
 fn begin(f: impl FnOnce() + Send + 'static) {
@@ -1004,33 +1523,56 @@ impl Controller {
     fn receive(&self, groups: Vec<Group>, scan: Option<(Vec<Item>, bool)>, makers: HashMap<String, maker::Maker>) {
         let iv = self.ivars();
         let mut expected = false;
+        let scanned = scan.is_some();
         {
             let mut d = iv.data.borrow_mut();
             d.groups = groups;
             d.makers = makers;
-            if let Some((i, e)) = scan { d.items = i; expected = e; }
+            if let Some((i, e)) = scan {
+                d.items = i;
+                expected = e;
+                if !BUSY.load(Ordering::SeqCst) { *iv.flipped.borrow_mut() = None; }
+            }
         }
         iv.scanned.set(true);
+        // Turning on Open at Login for this app isn't news.
+        let own = update::this_app().ok().map(|p| p.to_string_lossy().into_owned());
         let seen: Vec<Sighting> = {
             let d = iv.data.borrow();
-            let see = |id: &str, name: &str, path: Option<String>| {
+            let see = |id: &str, name: &str, path: Option<String>, setup: Option<String>| {
                 let m = d.makers.get(id);
-                Sighting { id: id.into(), name: name.into(), path, maker: m.and_then(|m| m.key()), verified: m.is_some_and(|m| m.verified()) }
+                Sighting { id: id.into(), name: name.into(), path, maker: m.and_then(|m| m.key()), verified: m.is_some_and(|m| m.verified()), setup }
             };
-            d.groups.iter().filter(|g| !actions::protected(g)).map(|g| see(&g.id, &g.name, Some(g.app.clone().unwrap_or_else(|| g.path.clone()))))
-                .chain(d.items.iter().filter(|i| !view::is_apple(i)).map(|i| see(&i.id, &i.name, i.plist.clone().or_else(|| i.subject().map(str::to_string))))).collect()
+            d.groups.iter().filter(|g| !actions::protected(g)).map(|g| see(&g.id, &g.name, Some(g.app.clone().unwrap_or_else(|| g.path.clone())), None))
+                .chain(d.items.iter().filter(|i| !view::is_apple(i) && !own.as_ref().is_some_and(|o| i.app.as_deref() == Some(o))).map(|i| see(&i.id, &i.name, i.plist.clone().or_else(|| i.subject().map(str::to_string)), i.setup()))).collect()
         };
         let r = iv.history.borrow_mut().record(seen, actions::now(), expected);
         match r {
             Ok(fresh) if fresh.is_empty() => self.reload(),
-            Ok(_) => self.after_history(),
+            Ok(fresh) => {
+                iv.arrived.borrow_mut().extend(fresh);
+                if !scanned { RESCAN.store(true, Ordering::SeqCst); }
+                self.after_history();
+            }
             Err(e) => { self.saved(Err(e)); self.reload(); }
         }
+        if scanned { let new = iv.arrived.take(); if !new.is_empty() { self.announce(new); } }
+        self.judge_all();
+        let answer = iv.waiting.borrow_mut().take();
+        if let Some((a, id)) = answer { self.answer(a, id); }
     }
 }
 
 /// Debug builds only: walks through the window from a script such as "go 1;pick dummy;act Stop;shot /tmp/a.png",
 /// one step every few seconds, so the wiring can be checked without anyone at the keyboard.
+#[cfg(debug_assertions)]
+fn picture(view: &NSView, to: &str) {
+    let b = view.bounds();
+    let Some(rep) = view.bitmapImageRepForCachingDisplayInRect(b) else { return };
+    view.cacheDisplayInRect_toBitmapImageRep(b, &rep);
+    let png = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) };
+    if let Some(d) = png { println!("shot {to}: {}", d.writeToFile_atomically(&ns(to), true)); }
+}
 #[cfg(debug_assertions)]
 fn rehearse() {
     let Ok(script) = std::env::var("LC_SCRIPT") else { return };
@@ -1048,24 +1590,32 @@ fn rehearse() {
                         if let Some(n) = n { v.table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(n), false); }
                     }
                     "act" => if let Some(a) = Act::ALL.iter().find(|a| format!("{a:?}") == arg) {
-                        let offered = c.ivars().shown.borrow().as_ref().is_some_and(|i| i.acts.contains(a));
+                        let offered = c.ivars().shown.borrow().as_ref().is_some_and(|i| i.offers(*a));
                         println!("act {arg}: offered {offered}");
                         if offered { c.perform(*a); }
                     },
                     "update" => c.look_for_update(),
+                    "flip" => c.flip_login(arg == "on"),
+                    // The inspector alone, because its see-through background hides it from "shot".
+                    "panel" => { println!("panel {:?} of {:?}", v.details.frame().size, v.details.enclosingScrollView().map(|s| s.contentSize())); picture(&v.details, arg); }
+                    "settings" => c.show_settings(),
+                    "fold" => { c.ivars().unfolded.set(!c.ivars().unfolded.get()); c.reload(); }
+                    "login" => println!("login {arg}: {:?} on={} approval={}", if arg == "look" { Ok(()) } else { notice::open_at_login(arg == "on") }, notice::opens_at_login(), notice::needs_approval()),
+                    // As if a button in a notification was clicked: "notice Keep NAME".
+                    "notice" => if let Some((a, name)) = arg.split_once(' ') {
+                        let id = c.ivars().data.borrow().items.iter().find(|i| i.name == name).map(|i| i.id.clone());
+                        let a = match a { "Keep" => Answer::Keep, "Stop" => Answer::Stop, "Remove" => Answer::Remove, _ => Answer::Open };
+                        if let Some(id) = id { c.answer(a, id); }
+                    },
+                    "setshot" => if let Some(view) = c.ivars().settings.get().and_then(|w| w.window.contentView()).and_then(|v| unsafe { v.superview() }) { picture(&view, arg); },
                     "ok" => if let Some(s) = v.window.attachedSheet() { v.window.endSheet_returnCode(&s, NSAlertFirstButtonReturn) },
                     "cancel" => if let Some(s) = v.window.attachedSheet() { v.window.endSheet_returnCode(&s, NSAlertSecondButtonReturn) },
-                    "info" => println!("{:?}", c.ivars().shown.borrow().as_ref().map(|i| (&i.title, &i.note, &i.acts))),
+                    "info" => println!("{:?}", c.ivars().shown.borrow().as_ref().map(|i| format!("{i:#?}"))),
                     "rows" => for r in c.ivars().rows.borrow().iter() { println!("{} | {} | {} | {} | {}", r.name, r.kind, r.maker, r.status, r.notes); },
                     "shot" => {
                         let w = v.window.attachedSheet().unwrap_or_else(|| v.window.clone());
                         let view = w.contentView().and_then(|v| unsafe { v.superview() }).expect("frame");
-                        let b = view.bounds();
-                        if let Some(rep) = view.bitmapImageRepForCachingDisplayInRect(b) {
-                            view.cacheDisplayInRect_toBitmapImageRep(b, &rep);
-                            let png = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) };
-                            if let Some(d) = png { println!("shot {arg}: {}", d.writeToFile_atomically(&ns(arg), true)); }
-                        }
+                        picture(&view, arg);
                     }
                     // The real window as it appears on screen, which includes the see-through parts "shot" misses.
                     "photo" => {
@@ -1085,6 +1635,8 @@ pub fn run() {
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    #[cfg(debug_assertions)]
+    if std::env::var_os("LC_QUIET").is_some() { app.setActivationPolicy(NSApplicationActivationPolicy::Accessory); }
     #[cfg(debug_assertions)]
     if std::env::var_os("LC_DARK").is_some() { app.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref()); }
     let c = Controller::create(mtm);

@@ -1,8 +1,10 @@
 pub mod actions;
 pub mod grouping;
 pub mod history;
+pub mod insight;
 pub mod leftovers;
 pub mod maker;
+pub mod online;
 pub mod procs;
 pub mod shell;
 pub mod startup;

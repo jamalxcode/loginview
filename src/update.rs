@@ -3,7 +3,6 @@
 //! The checks catch a damaged, mixed up or unexpected download. They can't prove who made it, because the app has no
 //! Apple developer certificate: whoever controls the GitHub repository controls the updates.
 use crate::shell::run;
-use objc2_foundation::{NSFileManager, NSString, NSURL};
 use serde_json::Value;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
@@ -96,7 +95,7 @@ fn swap(a: &Path, b: &Path) -> Result<(), String> {
     Err(format!("The new version couldn’t take the place of this one, so nothing was changed.\n\n{}", std::io::Error::last_os_error()))
 }
 
-/// Downloads `r` and puts it where `app` is. The old version goes to the Trash.
+/// Downloads `r` and puts it where `app` is. The old version is kept as a zip file.
 pub fn install(r: &Release, app: &Path) -> Result<(), String> {
     let folder = app.parent().ok_or("The app has no folder.")?;
     // Next to the app, because a swap only works on the same disk.
@@ -121,14 +120,15 @@ fn fetch(r: &Release, work: &Path) -> Result<PathBuf, String> {
 }
 fn place(new: &Path, app: &Path, folder: &Path) -> Result<(), String> {
     swap(new, app)?;
-    // `new` now holds the old version.
-    let old = new.with_file_name(format!("Login Control {VERSION}.app"));
-    let old = if std::fs::rename(new, &old).is_ok() { old } else { new.to_path_buf() };
-    let url = NSURL::fileURLWithPath(&NSString::from_str(&old.to_string_lossy()));
-    if NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, None).is_err() {
-        // No Trash on this disk: leave the old version beside the new one.
-        let _ = std::fs::rename(&old, folder.join(format!("Login Control {VERSION}.app")));
-    }
+    // `new` now holds the old version. In the Trash it would make cleaning apps offer to remove this app's settings too.
+    let keep = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Application Support/Login Control");
+    let zip = keep.join("Previous Version.zip");
+    let part = keep.join("Previous Version.part");
+    let kept = std::fs::create_dir_all(&keep).is_ok()
+        && run("/usr/bin/ditto", &["-c", "-k", "--keepParent", &new.to_string_lossy(), &part.to_string_lossy()], QUICK).ok
+        && std::fs::rename(&part, &zip).is_ok();
+    // Without a saved copy, leave the old version beside the new one rather than lose it.
+    if !kept { let _ = std::fs::rename(new, folder.join(format!("Login Control {VERSION}.app"))); }
     Ok(())
 }
 
