@@ -403,7 +403,7 @@ pub fn save(path: &str, change: impl FnOnce(&mut Checks)) -> std::io::Result<()>
     })?;
     write(&home(), "checks.json", &data)
 }
-fn write(home: &str, name: &str, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write(home: &str, name: &str, data: &[u8]) -> std::io::Result<()> {
     std::fs::create_dir_all(folder(home))?;
     let tmp = folder(home).join(format!("{name}.tmp"));
     std::fs::write(&tmp, data)?;

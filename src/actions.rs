@@ -33,7 +33,8 @@ pub(crate) fn as_admin(command: &str, reason: &str) -> Result<String, String> {
     else { Err(r.err.trim().to_string()) }
 }
 
-fn send(sig: i32, list: &[&Proc], reason: &str) -> Problems {
+/// Without a `reason`, anything that needs an administrator is left alone instead of asking for one.
+fn send(sig: i32, list: &[&Proc], reason: Option<&str>) -> Problems {
     let mut problems = vec![];
     let mut admin = vec![];
     for p in list.iter().filter(|p| procs::still_same(p)) {
@@ -44,7 +45,7 @@ fn send(sig: i32, list: &[&Proc], reason: &str) -> Problems {
             e => problems.push(format!("{}: {e}", p.path)),
         }
     }
-    if !admin.is_empty() {
+    if let (false, Some(reason)) = (admin.is_empty(), reason) {
         // The password window can stay open a while, so each process is checked again as it is signalled.
         let cmds: Vec<String> = admin.iter().map(|p| format!(
             "[ \"$(LC_ALL=C /bin/ps -p {0} -o lstart= | /usr/bin/xargs)\" = {1} ] && /bin/kill -{sig} {0}", p.pid, shell::quote(&p.started))).collect();
@@ -54,13 +55,15 @@ fn send(sig: i32, list: &[&Proc], reason: &str) -> Problems {
 }
 
 /// Asks politely first, so apps can offer to save. `force` ends it at once.
-pub fn stop(g: &Group, force: bool) -> Problems {
+pub fn stop(g: &Group, force: bool) -> Problems { stop_with(g, force, Some(&format!("Login Control needs your permission to stop {}.", g.name))) }
+/// For Keep Off, which works by itself and so must never raise a prompt.
+pub fn stop_quietly(g: &Group) -> Problems { stop_with(g, false, None) }
+fn stop_with(g: &Group, force: bool, why: Option<&str>) -> Problems {
     if protected(g) { return vec![format!("{} is protected.", g.name)]; }
-    let why = format!("Login Control needs your permission to stop {}.", g.name);
     if !force {
         // A frozen process can't react to being asked to quit, so wake it first.
         let frozen: Vec<&Proc> = g.procs.iter().filter(|p| p.paused).collect();
-        if !frozen.is_empty() { send(libc::SIGCONT, &frozen, &why); }
+        if !frozen.is_empty() { send(libc::SIGCONT, &frozen, why); }
         let mut asked = false;
         for p in g.procs.iter().filter(|p| procs::still_same(p)) {
             if let Some(r) = NSRunningApplication::runningApplicationWithProcessIdentifier(p.pid) {
@@ -71,14 +74,14 @@ pub fn stop(g: &Group, force: bool) -> Problems {
         if asked { return vec![]; }
     }
     let list: Vec<&Proc> = g.procs.iter().rev().collect();
-    send(if force { libc::SIGKILL } else { libc::SIGTERM }, &list, &why)
+    send(if force { libc::SIGKILL } else { libc::SIGTERM }, &list, why)
 }
 pub fn pause(g: &Group) -> Problems {
     if protected(g) { return vec![format!("{} is protected.", g.name)]; }
-    send(libc::SIGSTOP, &g.procs.iter().collect::<Vec<_>>(), &format!("Login Control needs your permission to pause {}.", g.name))
+    send(libc::SIGSTOP, &g.procs.iter().collect::<Vec<_>>(), Some(&format!("Login Control needs your permission to pause {}.", g.name)))
 }
 pub fn resume(g: &Group) -> Problems {
-    send(libc::SIGCONT, &g.procs.iter().rev().collect::<Vec<_>>(), &format!("Login Control needs your permission to resume {}.", g.name))
+    send(libc::SIGCONT, &g.procs.iter().rev().collect::<Vec<_>>(), Some(&format!("Login Control needs your permission to resume {}.", g.name)))
 }
 pub fn alive(g: &Group) -> bool { g.procs.iter().any(procs::still_same) }
 

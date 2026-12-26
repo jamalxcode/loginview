@@ -4,6 +4,8 @@ pub mod history;
 pub mod insight;
 pub mod leftovers;
 pub mod maker;
+pub mod extensions;
+pub mod load;
 pub mod online;
 pub mod orphans;
 pub mod procs;

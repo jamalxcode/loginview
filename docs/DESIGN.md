@@ -74,7 +74,27 @@ Why Login Control works the way it does, and what could come next.
 - Uninstall turns off auto-start first, then stops the app, then moves files. In any other order macOS could restart it halfway through.
 - If the app is still running, nothing is moved.
 - Only files in a short list of known folders can go to the Trash. Files that only might belong to the app start unticked.
+- `tests/pretend-service.sh` installs a harmless system-wide service, for trying removal with a real approval.
 - System tools are run directly, not through a shell. The exceptions are actions that need an administrator, and reopening after an update.
+
+## Keeping things off
+
+- The rule works by itself, so it never raises a prompt. A system-wide service that comes back is announced with a Stop button instead, and only that click asks for approval.
+- It asks politely, never by force, and leaves the same process alone for a minute, because it may be asking about unsaved work.
+- It also switches off whatever was set to start it again. Something that keeps returning is announced once every ten minutes at most.
+- A helper inside an app has no rule of its own, because keeping it off would mean keeping the whole app off.
+- It works only while Login Control is open. There is no hidden helper, since that's the kind of thing this app is about.
+
+## A week of history
+
+- Use is added up by the hour and forgotten after seven days. It stays on this Mac.
+- Processor use is averaged over all the time watched, so something that is busy for one minute a day doesn't look heavy.
+
+## Browser extensions
+
+- They are read from the browsers' own files. Safari doesn't let others see which ones are on, and the list says so.
+- Login Control doesn't remove them. Browsers check their own files and would put an extension back or report damage, so it opens the browser's own page instead.
+- "Reads every website" is a fact about what was allowed, not a verdict. Ad blockers and password managers need it too.
 
 ## Administrator requests
 
@@ -97,6 +117,4 @@ small and needs no web view.
 ## Ideas for later
 
 - Sign with an Apple Developer ID and have Apple notarize it. This would remove the first-open warning and let updates prove who made them.
-- A rule that stops something again whenever it comes back.
-- List browser extensions and other add-ons.
 - A build that also runs on Intel Macs.

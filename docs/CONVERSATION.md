@@ -112,5 +112,6 @@ administrator haven't been tried for real, and browser extensions are missing.
 > do all
 
 Version 0.4.0 covers the first four with All Apps, Leftovers, selecting several items and Worth Removing.
+Version 0.5.0 adds **Keep it off**, Past Week and Browser Extensions.
 
 The reasons behind these choices are in [DESIGN.md](DESIGN.md).

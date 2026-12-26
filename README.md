@@ -20,13 +20,16 @@ macOS blocks it the first time you open it. [Install](#install) says what to do.
 - **All Apps:** every app in your Applications folders, running or not.
 - **Leftovers:** files in your Library whose app is gone. **Get App List** helps it recognise more of them.
 - **Several at once:** Command-click items, or press Command-A, then stop, turn off or remove them together. The list of files shows how much space the ticked ones take.
-- **Off & Removed:** what you turned off or uninstalled, so you can undo it.
+- **Browser Extensions:** what's added to Safari, Firefox, Chrome and browsers built on it, and what each one can read. A new one is announced. Turning one off or removing it happens in its browser.
+- **Past Week:** average and peak memory, average processor use, and how much of the time each app was running. It covers the time Login Control was open.
+- **Keep it off:** a switch that stops something whenever it comes back, and tells you.
+- **Off & Removed:** what you turned off, uninstalled or keep off, so you can undo it.
 
 Each item has an **Open at login** switch and **Stop**, **Pause** and **Force Stop** buttons. All of them keep the app
 installed. **Uninstall** is separate. It shows you the app's files first, then moves the ones you tick to the Trash.
 
 It watches only while it's open. Closing the window keeps it running in the menu bar, and **Settings** has an option to
-open it at login. It doesn't list browser extensions.
+open it at login.
 
 ## What it can tell you about an app
 
@@ -75,6 +78,7 @@ The app never asks for an administrator by itself. macOS asks for Touch ID or a 
 - choose **Get Full List**, which reads the list behind Login Items in System Settings
 - stop, turn off or remove a system-wide service
 - remove files that belong to the system
+- choose Stop in a notification about a system-wide service you keep off
 - choose **Read Its Maker** for a file only administrators may read
 
 macOS asks once whether Login Control may send notifications. Full Disk Access is optional.

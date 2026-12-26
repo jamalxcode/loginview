@@ -1,16 +1,17 @@
 //! Native AppKit front end: sidebar, table, inspector, toolbar, menu bar and alerts.
 //! Everything here runs on the main thread. Scans and actions run on worker threads and report back.
-use crate::notice::{self, Answer};
+use crate::notice::{self, Answer, Buttons};
 use crate::view::{self, Act, App, COLUMNS, Target, Data, Info, Insight, Row, SECTIONS, Section, Tone};
 use dispatch2::DispatchQueue;
 use lccore::actions::{self, Problems};
 use lccore::grouping::{self, Group};
-use lccore::history::{History, Sighting, TurnedOff};
+use lccore::history::{History, Kept, Sighting, TurnedOff};
 use lccore::leftovers::{Leftover, Rules};
 use lccore::startup::{self, Item, Kind};
 use lccore::insight::{self, Subject, Verdict};
 use lccore::online::{self, Key};
-use lccore::{maker, orphans, procs, update};
+use lccore::load::{Load, Week};
+use lccore::{extensions, maker, orphans, procs, update};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -79,6 +80,10 @@ struct Views {
     banner_button: Retained<NSButton>,
 }
 
+/// `process` tells one appearance from the next.
+#[derive(Clone)]
+struct Guarded { process: String, acted: Instant, told: Option<Instant> }
+
 /// The running total in the removal sheet: each tick box with its size, and the line that shows the sum.
 struct Tally { boxes: Vec<(Retained<NSButton>, u64)>, line: Retained<NSTextField> }
 
@@ -94,6 +99,8 @@ pub struct Ivars {
     /// How the person sorted each list.
     sorted: RefCell<HashMap<&'static str, (String, bool)>>,
     tally: RefCell<Option<Tally>>,
+    /// When Keep Off last acted on something, and when it last said so.
+    guarded: RefCell<HashMap<String, Guarded>>,
     shown: RefCell<Option<Info>>,
     search: RefCell<String>,
     apple: Cell<bool>,
@@ -228,6 +235,8 @@ define_class!(
         fn ticked(&self, _s: Option<&AnyObject>) { self.add_up(); }
         #[unsafe(method(loginSwitch:))]
         fn login_switch(&self, s: &NSSwitch) { self.flip_login(s.state() == NSControlStateValueOn); }
+        #[unsafe(method(guardSwitch:))]
+        fn guard_switch(&self, s: &NSSwitch) { self.perform(if s.state() == NSControlStateValueOn { Act::Guard } else { Act::Allow }); }
         #[unsafe(method(openAtLogin:))]
         fn open_at_login(&self, b: &NSButton) {
             if let Err(e) = notice::open_at_login(b.state() == NSControlStateValueOn) { self.tell("That couldn’t be changed", &e); }
@@ -332,7 +341,7 @@ impl Controller {
         let path = std::env::var_os("LC_HISTORY").map_or(path, Into::into);
         let this = Self::alloc(mtm).set_ivars(Ivars {
             views: OnceCell::new(), data: RefCell::default(), history: RefCell::new(History::open(path, actions::now())), rows: RefCell::default(),
-            section: Cell::new(Section::Running), selected: RefCell::default(), many: RefCell::default(), sorted: RefCell::default(), tally: RefCell::default(), shown: RefCell::default(), search: RefCell::default(),
+            section: Cell::new(Section::Running), selected: RefCell::default(), many: RefCell::default(), sorted: RefCell::default(), tally: RefCell::default(), guarded: RefCell::default(), shown: RefCell::default(), search: RefCell::default(),
             apple: Cell::new(false), filling: Cell::new(false), scanned: Cell::new(false),
             insights: RefCell::default(), looking: RefCell::default(), flipped: RefCell::default(), settings: OnceCell::new(), waiting: RefCell::default(), arrived: RefCell::default(),
         });
@@ -384,9 +393,9 @@ impl Controller {
             c.setWidth(width);
             c.setMinWidth(44.0);
             // Numbers and dates are most useful biggest or newest first.
-            let up = !matches!(id, "memory" | "cpu" | "date" | "size");
+            let up = !matches!(id, "memory" | "cpu" | "date" | "size" | "peak" | "share");
             c.setSortDescriptorPrototype(Some(&NSSortDescriptor::sortDescriptorWithKey_ascending(Some(&ns(id)), up)));
-            if matches!(id, "memory" | "cpu" | "size") { c.headerCell().setAlignment(NSTextAlignment::Right); }
+            if matches!(id, "memory" | "cpu" | "size" | "peak" | "share") { c.headerCell().setAlignment(NSTextAlignment::Right); }
             table.addTableColumn(&c);
         }
         unsafe { table.setMenu(Some(&self.item_menu(mtm))) };
@@ -526,6 +535,8 @@ impl Controller {
         self.add_act(&m, Act::Resume, "r").setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Shift);
         self.add_act(&m, Act::Force, "");
         m.addItem(&NSMenuItem::separatorItem(mtm));
+        self.add_act(&m, Act::Guard, "");
+        self.add_act(&m, Act::Allow, "");
         self.add_act(&m, Act::TurnOff, "");
         self.add_act(&m, Act::TurnOn, "");
         self.add_act(&m, Act::Settings, "");
@@ -536,6 +547,7 @@ impl Controller {
         m.addItem(&NSMenuItem::separatorItem(mtm));
         self.add_act(&m, Act::Known, "k");
         self.add_act(&m, Act::Forget, "");
+        self.add_act(&m, Act::Browser, "");
         self.add_act(&m, Act::Reveal, "o").setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Shift);
         m.addItem(&NSMenuItem::separatorItem(mtm));
         self.add_act(&m, Act::PutBack, "");
@@ -646,7 +658,7 @@ impl Controller {
             } else {
                 rules.push(text.leadingAnchor().constraintEqualToAnchor_constant(&c.leadingAnchor(), 2.0));
             }
-            if matches!(k.as_str(), "memory" | "cpu" | "size") {
+            if matches!(k.as_str(), "memory" | "cpu" | "size" | "peak" | "share") {
                 text.setAlignment(NSTextAlignment::Right);
                 text.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(NSFont::systemFontSize(), unsafe { NSFontWeightRegular })));
             }
@@ -752,6 +764,7 @@ impl Controller {
             let size: u64 = rows.iter().filter_map(|r| r.size).sum();
             if size > 0 { sub += &format!(", {}", view::bytes(size)); }
         }
+        if s == Section::Week && total > 0 { sub += ", averages for the time Login Control was open"; }
         let waiting = matches!(s, Section::Apps | Section::Leftovers | Section::Worth) && !iv.data.borrow().searched;
         if waiting { sub = "Checking…".into(); }
         let hint = if total > 0 { String::new() } else if waiting { "Looking through your apps…".into() } else if !iv.scanned.get() { sub = "Checking…".into(); "Looking at what runs on this Mac…".into() }
@@ -760,6 +773,8 @@ impl Controller {
                 Section::New => format!("Nothing new.\nWatching since {}. Anything that shows up later appears here.", iv.history.borrow().began().map(|b| date_text(b as i64)).unwrap_or_default()),
                 Section::Worth => "Nothing stands out.\nApps you haven’t opened for two months, leftovers and anything suspicious show up here.".into(),
                 Section::Undo => "What you turn off or uninstall is kept here, so you can undo it.".into(),
+                Section::Extensions => "No browser extensions found.".into(),
+                Section::Week => "Nothing recorded yet. This fills up while Login Control is open.".into(),
                 _ => "Nothing to show".into(),
             } };
         if BUSY.load(Ordering::SeqCst) { sub = "Working…".into(); }
@@ -865,6 +880,22 @@ impl Controller {
                     put(&pair);
                 }
 
+                if let Some(s) = &i.guard {
+                    let row = NSStackView::new(mtm);
+                    row.setSpacing(8.0);
+                    let sw = NSSwitch::new(mtm);
+                    sw.setControlSize(NSControlSize::Small);
+                    sw.setState(if s.on { NSControlStateValueOn } else { NSControlStateValueOff });
+                    sw.setEnabled(!BUSY.load(Ordering::SeqCst));
+                    unsafe { sw.setTarget(Some(self)); sw.setAction(Some(sel!(guardSwitch:))); }
+                    sw.setAccessibilityLabel(Some(&ns("Keep it off")));
+                    row.addArrangedSubview(&label("Keep it off", &NSFont::systemFontOfSize(13.0), &first, mtm));
+                    row.addArrangedSubview(&sw);
+                    let pair = stack(mtm, 1.0);
+                    pair.addArrangedSubview(&row);
+                    pair.addArrangedSubview(&label(&s.caption, &small, &second, mtm));
+                    put(&pair);
+                }
                 if !i.facts.is_empty() {
                     line();
                     let grid = NSGridView::gridViewWithNumberOfColumns_rows(2, 0, mtm);
@@ -1119,6 +1150,14 @@ impl Controller {
     pub(crate) fn answer(&self, a: Answer, id: String) {
         if !self.ivars().scanned.get() { *self.ivars().waiting.borrow_mut() = Some((a, id)); return; }
         let running = { let d = self.ivars().data.borrow(); d.groups.iter().any(|g| g.id == id) || d.items.iter().find(|i| i.id == id).is_some_and(|i| d.running(i).is_some()) };
+        if let Some(key) = id.strip_prefix("keep:") {
+            match a {
+                Answer::Allow => self.perform_on(Act::Allow, id),
+                Answer::Stop => self.perform_on(Act::Stop, key.to_string()),
+                _ => { self.show_window(); self.select(&id); }
+            }
+            return;
+        }
         match a {
             Answer::Keep => self.set_familiar(&id, true),
             Answer::Stop if running => self.perform_on(Act::Stop, id),
@@ -1131,7 +1170,7 @@ impl Controller {
     }
     fn select(&self, id: &str) {
         let Some(v) = self.ivars().views.get() else { return };
-        let s = if self.ivars().history.borrow().is_new(id) { Section::New } else if self.ivars().data.borrow().items.iter().any(|i| i.id == id) { Section::Startup } else { Section::Running };
+        let s = if id.starts_with("keep:") { Section::Undo } else if self.ivars().history.borrow().is_new(id) { Section::New } else if self.ivars().data.borrow().items.iter().any(|i| i.id == id) { Section::Startup } else { Section::Running };
         if let Some(n) = SECTIONS.iter().position(|x| x.0 == s) { v.sidebar.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(n), false); }
         *self.ivars().selected.borrow_mut() = Some(id.to_string());
         self.ivars().many.borrow_mut().clear();
@@ -1150,8 +1189,8 @@ impl Controller {
                 for n in &list { println!("notice {n:?}"); }
                 if list.len() > 3 {
                     let names: Vec<_> = list.iter().take(4).map(|n| n.1.clone()).collect();
-                    notice::show(&list[0].0, &format!("{} new things in the background", list.len()), &format!("{} and others. Open Login Control to look at them.", names.join(", ")), false);
-                } else { for (id, name, text) in &list { notice::show(id, name, text, true); } }
+                    notice::show(&list[0].0, &format!("{} new things in the background", list.len()), &format!("{} and others. Open Login Control to look at them.", names.join(", ")), Buttons::None);
+                } else { for (id, name, text) in &list { notice::show(id, name, text, Buttons::Arrival); } }
                 c.reload();
             });
         });
@@ -1343,9 +1382,74 @@ impl Controller {
                 { let d = iv.data.borrow(); for i in ids.iter().flat_map(|i| view::login_items(&d, i)).filter(|i| i.enabled && view::can_switch(i)) { if !items.iter().any(|x| x.id == i.id) { items.push(i.clone()); } } }
                 work(move || turn_all_off(&items));
             }
+            Act::Guard => self.guard(&ids),
             Act::Known => for i in ids.iter().filter(|i| iv.history.borrow().is_new(i)).cloned().collect::<Vec<_>>() { self.set_familiar(&i, true); },
             Act::Uninstall | Act::Discard => self.remove(ids),
             _ => {}
+        }
+    }
+    /// Starts keeping things off: no more opening at login, stopped now, and watched from here on.
+    fn guard(&self, ids: &[String]) {
+        let iv = self.ivars();
+        let (rules, items, groups) = {
+            let d = iv.data.borrow();
+            let rules: Vec<(String, Kept)> = ids.iter().filter_map(|i| view::guard(&d, i)).filter(|g| !iv.history.borrow().kept().contains_key(&g.0)).collect();
+            let mut items: Vec<Item> = vec![];
+            for i in ids.iter().flat_map(|i| view::login_items(&d, i)).filter(|i| i.enabled && view::can_switch(i)) { if !items.iter().any(|x| x.id == i.id) { items.push(i.clone()); } }
+            (rules, items, view::running(&d, ids))
+        };
+        for (id, k) in rules { let r = iv.history.borrow_mut().keep_off(&id, k); self.saved(r); }
+        for g in &groups { iv.guarded.borrow_mut().insert(g.id.clone(), Guarded { process: process_of(g), acted: Instant::now(), told: None }); }
+        self.after_history();
+        work(move || {
+            let (mut p, off) = turn_all_off(&items);
+            p.extend(groups.iter().flat_map(|g| actions::stop(g, false)));
+            (p, off)
+        });
+    }
+    /// Stops whatever came back although it should stay off. This runs by itself, so nothing here may raise a prompt.
+    fn enforce(&self) {
+        if BUSY.load(Ordering::SeqCst) { return; }
+        let iv = self.ivars();
+        let mut jobs: Vec<(String, Kept, Option<Group>, Vec<Item>, bool, bool)> = vec![];
+        {
+            let (d, h, mut seen) = (iv.data.borrow(), iv.history.borrow(), iv.guarded.borrow_mut());
+            for (id, k) in h.kept() {
+                let g = d.groups.iter().find(|g| g.id == *id && !actions::protected(g));
+                let items: Vec<Item> = view::relapsed(&d, k).into_iter().cloned().collect();
+                if g.is_none() && items.is_empty() { continue; }
+                let process = g.map(process_of).unwrap_or_default();
+                let last = seen.get(id).cloned();
+                let again = last.as_ref().is_some_and(|l| l.process == process);
+                // The same process may still be asking about unsaved work, so it isn't pestered.
+                if again && last.as_ref().is_some_and(|l| l.acted.elapsed() < Duration::from_secs(60)) { continue; }
+                // Something that restarts every few seconds is worth one notification, not hundreds.
+                let tell = !again && last.as_ref().and_then(|l| l.told).is_none_or(|t| t.elapsed() > Duration::from_secs(600));
+                // Being switched back on and starting again is one return, not two.
+                let counts = !again && (g.is_some() || last.as_ref().is_none_or(|l| l.acted.elapsed() > Duration::from_secs(600)));
+                seen.insert(id.clone(), Guarded { process, acted: Instant::now(), told: if tell { Some(Instant::now()) } else { last.and_then(|l| l.told) } });
+                jobs.push((id.clone(), k.clone(), g.cloned(), items, tell, counts));
+            }
+        }
+        for (id, k, g, items, tell, counts) in jobs {
+            // What restarts it may have been switched back on since the last look.
+            if g.is_some() && items.is_empty() { RESCAN.store(true, Ordering::SeqCst); }
+            let root = g.as_ref().is_some_and(|g| g.procs.iter().any(|p| p.uid != unsafe { libc::getuid() }));
+            std::thread::spawn(move || {
+                let (_, off) = turn_all_off(&items);
+                if let Some(g) = g.as_ref().filter(|_| !root) { actions::stop_quietly(g); }
+                on_main(move |c| {
+                    if !root && counts { let r = c.ivars().history.borrow_mut().came_back(&id, actions::now()); c.saved(r); }
+                    for t in off { let r = c.ivars().history.borrow_mut().add_off(t); c.saved(r); }
+                    #[cfg(debug_assertions)]
+                    println!("kept off {} root={root} tell={tell}", k.name);
+                    if tell && notice::wanted() {
+                        if root { notice::show(&format!("keep:{id}"), &format!("{} is back", k.name), "You asked to keep it off. Stopping it needs your approval.", Buttons::StopOrAllow); }
+                        else { notice::show(&format!("keep:{id}"), &format!("{} came back and was stopped", k.name), "You asked to keep it off.", Buttons::Allow); }
+                    }
+                    c.after_history();
+                });
+            });
         }
     }
     fn remove(&self, ids: Vec<String>) {
@@ -1412,6 +1516,18 @@ impl Controller {
                 open_url("x-apple.systempreferences:com.apple.LoginItems-Settings.extension");
             }
             Act::Known => self.set_familiar(&id, true),
+            Act::Guard => self.guard(&[id]),
+            Act::Allow => {
+                let key = id.strip_prefix("keep:").map(str::to_string).or_else(|| view::guard(&iv.data.borrow(), &id).map(|g| g.0)).unwrap_or(id);
+                let r = iv.history.borrow_mut().allow(&key);
+                self.saved(r);
+                iv.guarded.borrow_mut().remove(&key);
+                self.after_history();
+            }
+            Act::Browser => {
+                let e = iv.data.borrow().extensions.iter().find(|e| e.id == id).cloned();
+                if let Some(e) = e { open_browser(&e); }
+            }
             Act::Forget => self.set_familiar(&id, false),
             Act::FullList => begin(|| {
                 #[cfg(debug_assertions)]
@@ -1570,6 +1686,22 @@ impl Controller {
 
 // MARK: Worker threads
 
+/// Tells one run of a program from the next.
+fn process_of(g: &Group) -> String { g.procs.iter().min_by_key(|p| (p.epoch, p.pid)).map(|p| format!("{} {}", p.pid, p.started)).unwrap_or_default() }
+
+/// Opens the browser's own page for an extension. Only the browser itself understands these addresses.
+fn open_browser(e: &extensions::Extension) {
+    let w = NSWorkspace::sharedWorkspace();
+    let app = format!("/Applications/{}.app", e.browser);
+    let Some(app) = [app.clone(), format!("{}{app}", home())].into_iter().find(|p| std::path::Path::new(p).exists()) else { return };
+    let app = NSURL::fileURLWithPath(&ns(&app));
+    let how = NSWorkspaceOpenConfiguration::configuration();
+    match e.page.as_deref().and_then(|p| NSURL::URLWithString(&ns(p))) {
+        Some(u) => w.openURLs_withApplicationAtURL_configuration_completionHandler(&NSArray::from_retained_slice(&[u]), &app, &how, None),
+        None => w.openApplicationAtURL_configuration_completionHandler(&app, &how, None),
+    }
+}
+
 fn open_url(u: &str) { if let Some(u) = NSURL::URLWithString(&ns(u)) { NSWorkspace::sharedWorkspace().openURL(&u); } }
 
 /// Looks at several paths, four at a time.
@@ -1660,6 +1792,8 @@ fn start_watching() {
         let (home, uid) = (home(), unsafe { libc::getuid() });
         let mut items: Vec<Item> = vec![];
         let mut tick = 0u32;
+        let mut load = Load::open(&home);
+        let mut turns = 0u32;
         loop {
             // What starts at login changes rarely and is slower to read, so it's checked every few minutes or on request.
             let full = RESCAN.swap(false, Ordering::SeqCst) || tick >= 60;
@@ -1677,7 +1811,14 @@ fn start_watching() {
                 makers.insert(g.id.clone(), maker::of(script.as_deref().or(g.app.as_deref()).unwrap_or(&g.path)));
             }
             for i in &items { if let Some(s) = i.subject() { makers.insert(i.id.clone(), maker::of(s)); } }
-            on_main(move |c| c.receive(groups, scan, makers));
+            load.add(&groups, actions::now());
+            let weeks = (turns.is_multiple_of(12)).then(|| { load.save(&home); load.weeks(actions::now()) });
+            turns += 1;
+            let found = full.then(|| extensions::find(&home));
+            on_main(move |c| {
+                c.more(weeks, found);
+                c.receive(groups, scan, makers);
+            });
             for _ in 0..10 {
                 if RESCAN.load(Ordering::SeqCst) { break; }
                 std::thread::sleep(Duration::from_millis(500));
@@ -1688,6 +1829,29 @@ fn start_watching() {
 }
 
 impl Controller {
+    fn more(&self, weeks: Option<Vec<Week>>, found: Option<Vec<extensions::Extension>>) {
+        let iv = self.ivars();
+        if let Some(w) = weeks { iv.data.borrow_mut().weeks = w; }
+        let Some(found) = found else { return };
+        let seen = found.iter().map(|e| Sighting { id: e.id.clone(), name: e.name.clone(), path: Some(e.path.clone()), maker: None, verified: false, setup: None }).collect();
+        iv.data.borrow_mut().extensions = found;
+        let r = iv.history.borrow_mut().record_extensions(seen, actions::now());
+        match r {
+            Ok(new) if !new.is_empty() => {
+                if notice::wanted() {
+                    let d = iv.data.borrow();
+                    for e in new.iter().take(3).filter_map(|n| d.extensions.iter().find(|e| e.id == *n)) {
+                        #[cfg(debug_assertions)]
+                        println!("extension {}", e.name);
+                        notice::show(&e.id, &format!("New in {}: {}", e.browser, e.name), if e.every_site { "This browser extension can read every website you visit." } else { "A browser extension was added." }, Buttons::None);
+                    }
+                }
+                self.after_history();
+            }
+            Ok(_) => {}
+            Err(e) => self.saved(Err(e)),
+        }
+    }
     fn receive(&self, groups: Vec<Group>, scan: Option<(Vec<Item>, bool)>, makers: HashMap<String, maker::Maker>) {
         let iv = self.ivars();
         let mut expected = false;
@@ -1725,6 +1889,7 @@ impl Controller {
             Err(e) => { self.saved(Err(e)); self.reload(); }
         }
         if scanned { let new = iv.arrived.take(); if !new.is_empty() { self.announce(new); } }
+        self.enforce();
         self.judge_all();
         self.search_all();
         let answer = iv.waiting.borrow_mut().take();
@@ -1766,6 +1931,7 @@ fn rehearse() {
                         if offered || *a == Act::Names { c.perform(*a); }
                     },
                     "update" => c.look_for_update(),
+                    "rescan" => RESCAN.store(true, Ordering::SeqCst),
                     "flip" => c.flip_login(arg == "on"),
                     // The inspector alone, because its see-through background hides it from "shot".
                     "panel" => { println!("panel {:?} of {:?}", v.details.frame().size, v.details.enclosingScrollView().map(|s| s.contentSize())); picture(&v.details, arg); }
@@ -1773,8 +1939,9 @@ fn rehearse() {
                     "login" => println!("login {arg}: {:?} on={} approval={}", if arg == "look" { Ok(()) } else { notice::open_at_login(arg == "on") }, notice::opens_at_login(), notice::needs_approval()),
                     // As if a button in a notification was clicked: "notice Keep NAME".
                     "notice" => if let Some((a, name)) = arg.split_once(' ') {
-                        let id = c.ivars().data.borrow().items.iter().find(|i| i.name == name).map(|i| i.id.clone());
-                        let a = match a { "Keep" => Answer::Keep, "Stop" => Answer::Stop, "Remove" => Answer::Remove, _ => Answer::Open };
+                        let id = c.ivars().data.borrow().items.iter().find(|i| i.name == name && a != "Allow").map(|i| i.id.clone());
+                        let a = match a { "Keep" => Answer::Keep, "Stop" => Answer::Stop, "Remove" => Answer::Remove, "Allow" => Answer::Allow, _ => Answer::Open };
+                        let id = id.or_else(|| c.ivars().history.borrow().kept().iter().find(|k| k.1.name == name && a == Answer::Allow).map(|k| format!("keep:{}", k.0)));
                         if let Some(id) = id { c.answer(a, id); }
                     },
                     "setshot" => if let Some(view) = c.ivars().settings.get().and_then(|w| w.window.contentView()).and_then(|v| unsafe { v.superview() }) { picture(&view, arg); },

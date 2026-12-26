@@ -1,23 +1,27 @@
 //! What each list and the inspector say. No AppKit here, so wording and rules stay in one place.
 use lccore::actions::{self, OffBy};
 use lccore::grouping::{self, Group};
-use lccore::history::History;
+use lccore::history::{History, Kept};
 use lccore::insight::{self, Access, Checks, Local, Quick, Usage, Scan, Seal, Signs, Subject, Verdict};
 use lccore::online::{Advice, Suggestion};
 use lccore::maker::{Maker, Trust};
+use lccore::extensions::Extension;
+use lccore::load::Week;
 use lccore::orphans::Orphan;
 use lccore::startup::{Item, Kind};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Section { Running, Startup, New, Worth, Apps, Leftovers, Undo }
-pub const SECTIONS: [(Section, &str, &str); 7] = [
+pub enum Section { Running, Startup, New, Worth, Apps, Leftovers, Extensions, Week, Undo }
+pub const SECTIONS: [(Section, &str, &str); 9] = [
     (Section::Running, "Running Now", "bolt"),
     (Section::Startup, "Starts at Login", "power"),
     (Section::New, "Just Appeared", "sparkles"),
     (Section::Worth, "Worth Removing", "lightbulb"),
     (Section::Apps, "All Apps", "square.grid.2x2"),
     (Section::Leftovers, "Leftovers", "shippingbox"),
+    (Section::Extensions, "Browser Extensions", "puzzlepiece.extension"),
+    (Section::Week, "Past Week", "chart.bar"),
     (Section::Undo, "Off & Removed", "arrow.uturn.backward"),
 ];
 
@@ -39,35 +43,42 @@ pub struct Row {
     pub checking: bool,
     pub opened: Option<i64>,
     pub size: Option<u64>,
+    pub peak: Option<u64>,
+    /// How much of the time it was running, from 0 to 1.
+    pub share: Option<f64>,
 }
 
 /// (identifier, title, width). The name takes whatever room is left.
-pub const COLUMNS: [(&str, &str, f64); 11] = [
+pub const COLUMNS: [(&str, &str, f64); 13] = [
     ("name", "Name", 150.0), ("verdict", "Verdict", 74.0), ("kind", "Type", 132.0), ("maker", "Made By", 112.0), ("status", "Status", 56.0),
     ("opened", "Last Opened", 78.0), ("size", "On Disk", 58.0), ("memory", "Memory", 62.0), ("cpu", "% CPU", 46.0),
+    ("peak", "Peak Memory", 100.0), ("share", "Time Running", 100.0),
     ("notes", "Notes", 120.0), ("date", "Date", 110.0),
 ];
 pub fn shows(s: Section, col: &str) -> bool {
     match s {
-        Section::Running => !matches!(col, "kind" | "status" | "date"),
+        Section::Running => !matches!(col, "kind" | "status" | "date" | "peak" | "share"),
         Section::Startup => matches!(col, "name" | "verdict" | "kind" | "maker" | "status" | "notes" | "opened" | "size"),
         Section::New => matches!(col, "name" | "verdict" | "kind" | "maker" | "date"),
         Section::Worth => matches!(col, "name" | "notes" | "size"),
         Section::Apps => matches!(col, "name" | "verdict" | "maker" | "status" | "opened" | "size" | "notes"),
         Section::Leftovers => matches!(col, "name" | "size" | "date" | "notes"),
+        Section::Extensions => matches!(col, "name" | "kind" | "status" | "notes"),
+        Section::Week => matches!(col, "name" | "memory" | "cpu" | "peak" | "share"),
         Section::Undo => matches!(col, "name" | "kind" | "date"),
     }
 }
 /// Titles and widths that differ from the usual ones.
 pub fn title(s: Section, col: &str) -> Option<&'static str> {
-    Some(match (s, col) { (Section::New, "date") => "First Seen", (Section::Leftovers, "date") => "Last Changed", (_, "date") => "Date", (Section::Worth, "notes") => "Why", (_, "notes") => "Notes", _ => return None })
+    Some(match (s, col) { (Section::New, "date") => "First Seen", (Section::Leftovers, "date") => "Last Changed", (_, "date") => "Date", (Section::Worth, "notes") => "Why", (Section::Extensions, "notes") => "What It Can Do", (_, "notes") => "Notes",
+        (Section::Extensions, "kind") => "Browser", (_, "kind") => "Type", (Section::Week, "memory") => "Avg. Memory", (_, "memory") => "Memory", (Section::Week, "cpu") => "Avg. % CPU", (_, "cpu") => "% CPU", _ => return None })
 }
 pub fn width(s: Section, col: &str) -> f64 {
-    match (s, col) { (Section::Worth, "notes") => 430.0, (Section::Leftovers, "notes") => 330.0, (Section::Apps, "opened") => 96.0, (Section::Apps | Section::Worth | Section::Leftovers, "size") => 78.0, _ => COLUMNS.iter().find(|c| c.0 == col).map_or(100.0, |c| c.2) }
+    match (s, col) { (Section::Worth, "notes") => 430.0, (Section::Extensions, "notes") => 330.0, (Section::Week, "memory" | "cpu") => 100.0, (Section::Undo, "kind") => 260.0, (Section::Leftovers, "notes") => 330.0, (Section::Apps, "opened") => 96.0, (Section::Apps | Section::Worth | Section::Leftovers, "size") => 78.0, _ => COLUMNS.iter().find(|c| c.0 == col).map_or(100.0, |c| c.2) }
 }
 /// How each list is sorted until the person picks something else.
 pub fn order(s: Section) -> (&'static str, bool) {
-    match s { Section::Running | Section::Startup | Section::New => ("verdict", true), Section::Apps => ("opened", true), Section::Worth | Section::Leftovers => ("size", false), Section::Undo => ("date", false) }
+    match s { Section::Running | Section::Startup | Section::New => ("verdict", true), Section::Apps => ("opened", true), Section::Worth | Section::Leftovers => ("size", false), Section::Undo => ("date", false), Section::Extensions => ("kind", true), Section::Week => ("cpu", false) }
 }
 
 /// An installed app, whether or not it's running.
@@ -91,6 +102,8 @@ pub struct Data {
     pub usage: HashMap<String, Usage>,
     pub apps: Vec<App>,
     pub orphans: Vec<Orphan>,
+    pub extensions: Vec<Extension>,
+    pub weeks: Vec<Week>,
     /// Whether the apps and leftovers have been looked through yet.
     pub searched: bool,
     /// Where this app is, so it never offers to remove itself.
@@ -148,7 +161,48 @@ fn silent(u: &Usage, now: i64) -> Option<i64> { if u.opened.is_some() { return N
 #[derive(Clone, Debug, Default)]
 pub struct Target { pub name: String, pub app: Option<String>, pub items: Vec<Item>, pub group: Option<Group>, pub orphans: Vec<Orphan> }
 
+/// A browser's own icon says most about where an extension lives.
+fn browser_app(name: &str) -> String { format!("/Applications/{name}.app") }
+fn abilities(e: &Extension, new: bool) -> String {
+    let mut n: Vec<String> = vec![];
+    if new { n.push("New".into()); }
+    if e.from_store == Some(false) { n.push("Not from a store".into()); }
+    if e.every_site { n.push("Reads every website".into()); } else if !e.sites.is_empty() { n.push(format!("Reads {}", count(e.sites.len(), "website"))); }
+    n.extend(e.powers.iter().map(|p| capital(p)));
+    n.join(", ")
+}
+/// Seven days as small bars, so a pattern shows at a glance.
+fn bars(days: &[Option<f64>; 7]) -> String {
+    let top = days.iter().flatten().fold(1.0f64, |a, b| a.max(*b));
+    days.iter().map(|d| match d { None => '·', Some(v) => ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'][((v / top * 7.0).round() as usize).min(7)] }).collect()
+}
+fn percent(v: f64) -> String { if v > 0.0 && v < 0.1 { "under 0.1".into() } else { format!("{v:.1}") } }
+
+/// What Keep Off would watch for a row: its identifier while running, and how to recognise its startup items.
+/// A helper inside an app has none of its own, because keeping it off would mean keeping the whole app off.
+pub fn guard(d: &Data, id: &str) -> Option<(String, Kept)> {
+    let new = |name: &str, app: Option<String>, label: Option<String>| Kept { name: name.into(), app, label, since: actions::now(), times: 0, last: None };
+    if let Some(g) = d.groups.iter().find(|g| g.id == id) { return (!actions::protected(g)).then(|| (g.id.clone(), new(&g.name, g.app.clone(), g.label.clone().filter(|_| g.app.is_none())))); }
+    if let Some(i) = d.items.iter().find(|i| i.id == id && !is_apple(i)) {
+        return match (i.kind, &i.app, &i.label) {
+            (Kind::LoginApp, Some(a), _) => Some((format!("app:{}", grouping::stable(a)), new(&i.name, Some(a.clone()), None))),
+            (Kind::Agent | Kind::Daemon, None, Some(l)) => Some((format!("job:{l}"), new(&i.name, None, Some(l.clone())))),
+            _ => None,
+        };
+    }
+    let a = d.app(id).filter(|a| d.own.as_deref() != Some(&a.path))?;
+    Some((id.into(), new(&grouping::app_name(&a.path), Some(a.path.clone()), None)))
+}
+/// Startup items a rule covers that are switched on and can be switched off without asking anyone.
+pub fn relapsed<'a>(d: &'a Data, k: &Kept) -> Vec<&'a Item> {
+    d.items.iter().filter(|i| i.enabled && i.kind != Kind::Daemon && actions::off_by(i) == OffBy::Launchd
+        && ((k.label.is_some() && i.label == k.label) || (k.app.is_some() && i.app == k.app))).collect()
+}
+
 impl Data {
+    fn icon(&self, id: &str) -> String {
+        self.groups.iter().find(|g| g.id == id).map(|g| g.app.clone().unwrap_or(g.path.clone())).or_else(|| self.app(id).map(|a| a.path.clone())).unwrap_or_default()
+    }
     pub fn app(&self, id: &str) -> Option<&App> { self.apps.iter().find(|a| a.id() == id) }
     fn maker(&self, id: &str) -> Option<&Maker> { self.makers.get(id).or_else(|| self.app(id).map(|a| &a.maker)) }
     fn likely(&self) -> Vec<&Orphan> { let now = actions::now() as i64; self.orphans.iter().filter(|o| o.likely(now)).collect() }
@@ -232,9 +286,10 @@ impl Data {
                       status: self.status(i).into(), notes: notes(h.is_new(&i.id), self.makers.get(&i.id), path, i.kind == Kind::Daemon), ..Default::default() }
             }).collect(),
             Section::New => h.arrivals().into_iter().map(|(id, a)| {
+                let ext = id.starts_with("ext:");
                 let ran = ["app:", "job:", "path:"].iter().any(|p| id.starts_with(p));
                 Row { id: id.clone(), name: a.name.clone(), icon: a.path.clone().unwrap_or_default(),
-                      kind: if a.maker_changed { "Its maker changed" } else if a.setup_changed { "What it starts changed" } else if ran { "First seen running" } else { "Added to startup" }.into(),
+                      kind: if a.maker_changed { "Its maker changed" } else if a.setup_changed { "What it starts changed" } else if ext { "Added to a browser" } else if ran { "First seen running" } else { "Added to startup" }.into(),
                       maker: self.makers.get(id).map(|m| m.name.clone()).unwrap_or_else(|| a.maker.clone()),
                       date: Some(a.first_seen as i64), ..Default::default() }
             }).collect(),
@@ -256,6 +311,11 @@ impl Data {
                 Row { id: format!("left:{}", o.name), name: o.name.clone(), icon: o.files.first().map(|f| f.0.clone()).unwrap_or_default(), date: o.changed, size: Some(o.size()).filter(|s| *s > 0),
                       notes: format!("{why}, {}{}", count(o.files.len(), "item"), if o.unknown_size() { ", some not measured" } else { "" }), ..Default::default() }
             }).collect(),
+            Section::Extensions => self.extensions.iter().map(|e| Row {
+                id: e.id.clone(), name: e.name.clone(), icon: browser_app(&e.browser), kind: e.browser.clone(), status: match e.on { Some(true) => "On", Some(false) => "Off", None => "" }.into(),
+                notes: abilities(e, h.is_new(&e.id)), ..Default::default() }).collect(),
+            Section::Week => self.weeks.iter().filter(|w| apple || !w.system).map(|w| Row {
+                id: w.id.clone(), name: w.name.clone(), icon: self.icon(&w.id), memory: Some(w.memory), cpu: Some(w.cpu), peak: Some(w.peak), share: (!w.system).then_some(w.share), ..Default::default() }).collect(),
             Section::Undo => {
                 let off = h.turned_off().iter().enumerate().map(|(n, t)| Row {
                     id: format!("off:{n}"), name: t.name.clone(), kind: "Turned off".into(), date: Some(t.date as i64),
@@ -264,9 +324,15 @@ impl Data {
                     id: format!("gone:{n}"), name: r.name.clone(), date: Some(r.date as i64),
                     kind: format!("In the Trash, {}", count(r.files.len(), "item")),
                     icon: r.files.first().map(|f| f.1.clone()).unwrap_or_default(), ..Default::default() });
-                off.chain(gone).collect()
+                let kept = h.kept().iter().map(|(id, k)| Row {
+                    id: format!("keep:{id}"), name: k.name.clone(), icon: k.app.clone().unwrap_or_default(), date: Some(k.last.unwrap_or(k.since) as i64),
+                    kind: if k.times == 0 { "Kept off".into() } else { format!("Kept off, stopped {}", count(k.times as usize, "time")) }, ..Default::default() });
+                kept.chain(off).chain(gone).collect()
             }
         };
+        if matches!(s, Section::Running | Section::Startup | Section::Apps) {
+            for r in rows.iter_mut().filter(|r| h.kept().contains_key(&r.id) || guard(self, &r.id).is_some_and(|g| h.kept().contains_key(&g.0))) { r.notes = if r.notes.is_empty() { "Kept off".into() } else { format!("Kept off, {}", r.notes) }; }
+        }
         if matches!(s, Section::Running | Section::Startup | Section::New | Section::Apps | Section::Worth) {
             for r in rows.iter_mut().filter(|r| !r.id.starts_with("left:")) {
                 if let Some(u) = whole(self, &r.id).and_then(|p| self.usage.get(&p)) {
@@ -301,12 +367,14 @@ pub fn sort(rows: &mut [Row], key: &str, up: bool) {
     }
     let none = |_: i64| String::new();
     // What isn't known goes last either way, so it can't pass for the oldest or the smallest.
-    let blank = |r: &Row| match key { "opened" => r.opened.is_none(), "size" => r.size.is_none(), _ => false };
+    let blank = |r: &Row| match key { "opened" => r.opened.is_none(), "size" => r.size.is_none(), "share" => r.share.is_none(), _ => false };
     rows.sort_by(|a, b| {
         if blank(a) != blank(b) { return blank(a).cmp(&blank(b)); }
         let o = match key {
             "opened" => a.opened.cmp(&b.opened),
             "size" => a.size.cmp(&b.size),
+            "peak" => a.peak.cmp(&b.peak),
+            "share" => a.share.partial_cmp(&b.share).unwrap_or(std::cmp::Ordering::Equal),
             "memory" => a.memory.cmp(&b.memory),
             "cpu" => a.cpu.partial_cmp(&b.cpu).unwrap_or(std::cmp::Ordering::Equal),
             "date" => a.date.cmp(&b.date),
@@ -325,6 +393,8 @@ pub fn cell(r: &Row, key: &str, date: &dyn Fn(i64) -> String) -> String {
         "maker" => r.maker.clone(),
         "status" => r.status.clone(),
         "notes" => r.notes.clone(),
+        "peak" => r.peak.map(bytes).unwrap_or_default(),
+        "share" => r.share.map(|s| format!("{:.0}%", s * 100.0)).unwrap_or_default(),
         "memory" => r.memory.map(bytes).unwrap_or_default(),
         "cpu" => r.cpu.map(|c| format!("{c:.1}")).unwrap_or_default(),
         _ => r.date.map(date).unwrap_or_default(),
@@ -332,12 +402,15 @@ pub fn cell(r: &Row, key: &str, date: &dyn Fn(i64) -> String) -> String {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Act { Discard, Names, Stop, KeepOff, Pause, Resume, Force, Uninstall, TurnOff, Settings, Known, Reveal, TurnOn, PutBack, FullList, Online, Ask, Identify, Forget }
+pub enum Act { Guard, Allow, Browser, Discard, Names, Stop, KeepOff, Pause, Resume, Force, Uninstall, TurnOff, Settings, Known, Reveal, TurnOn, PutBack, FullList, Online, Ask, Identify, Forget }
 impl Act {
-    pub const ALL: [Act; 19] = [Act::Discard, Act::Names, Act::Stop, Act::KeepOff, Act::Pause, Act::Resume, Act::Force, Act::Uninstall, Act::TurnOff, Act::Settings,
+    pub const ALL: [Act; 22] = [Act::Guard, Act::Allow, Act::Browser, Act::Discard, Act::Names, Act::Stop, Act::KeepOff, Act::Pause, Act::Resume, Act::Force, Act::Uninstall, Act::TurnOff, Act::Settings,
                                 Act::Known, Act::Reveal, Act::TurnOn, Act::PutBack, Act::FullList, Act::Online, Act::Ask, Act::Identify, Act::Forget];
     pub fn title(self) -> &'static str {
         match self {
+            Act::Guard => "Keep Off",
+            Act::Allow => "Stop Keeping It Off",
+            Act::Browser => "Manage in Browser",
             Act::Discard => "Move to Trash…",
             Act::Names => "Get App List…",
             Act::Stop => "Stop",
@@ -361,6 +434,9 @@ impl Act {
     }
     pub fn help(self) -> &'static str {
         match self {
+            Act::Guard => "Stops it now, and again whenever it comes back. It stays installed.",
+            Act::Allow => "Lets it run again. It isn’t started for you.",
+            Act::Browser => "Opens the browser’s own page for this extension, where you can turn it off or remove it.",
             Act::Discard => "Lists the files first. Nothing moves until you agree.",
             Act::Names => "Downloads Homebrew’s public list of Mac apps. Nothing about your Mac is sent.",
             Act::Stop => "Asks it to quit. It stays installed.",
@@ -400,6 +476,7 @@ pub struct Info {
     pub verdict: Option<(Verdict, String)>,
     pub about: String,
     pub login: Option<Switch>,
+    pub guard: Option<Switch>,
     /// Stop and its relatives. They stay visible, greyed out, when nothing is running.
     pub run: Vec<Act>,
     pub running: bool,
@@ -453,6 +530,7 @@ pub fn several(d: &Data, h: &History, ids: &[String]) -> Info {
         i.run_note = if i.running { "Stopping keeps them installed.".into() } else { "None of them is running.".into() };
         if ids.iter().flat_map(|i| login_items(d, i)).any(|x| x.enabled && can_switch(x)) { i.acts.push(Act::TurnOff); }
     }
+    if ids.iter().filter_map(|i| guard(d, i)).any(|g| !h.kept().contains_key(&g.0)) { i.acts.push(Act::Guard); }
     if ids.iter().any(|i| h.is_new(i)) { i.acts.push(Act::Known); }
     if !targets.is_empty() { i.remove.push(if targets.iter().all(|t| !t.orphans.is_empty()) { Act::Discard } else { Act::Uninstall }); }
     if targets.len() < ids.len() && !targets.is_empty() { i.note = format!("{} can’t be removed here and will be left alone.", count(ids.len() - targets.len(), "item")); }
@@ -640,6 +718,18 @@ pub fn info(d: &Data, h: &History, id: &str, x: Option<&Insight>, date: &dyn Fn(
         if l.usable && l.on && g.is_some() { i.menu.push(Act::KeepOff); }
         if !l.usable && login_items(d, id).iter().any(|i| i.kind != Kind::Cron) { i.acts.push(Act::Settings); }
         i.login = Some(l);
+        if let Some((key, _)) = guard(d, id) {
+            let on = h.kept().contains_key(&key);
+            let admin = g.is_some_and(Group::runs_as_root) || d.items.iter().any(|x| x.id == id && x.kind == Kind::Daemon);
+            let caption = match (on, admin) {
+                (_, true) => "It has full system access, so stopping it needs your approval. You’ll be told whenever it comes back, with a Stop button.",
+                (true, _) => "It’s stopped whenever it comes back, even if you open it, and you’re told. This works while Login Control is open.",
+                (false, _) => "Stops it now and whenever it comes back, while Login Control is open.",
+            };
+            i.guard = Some(Switch { on, usable: true, caption: caption.into() });
+            i.menu.push(if on { Act::Allow } else { Act::Guard });
+            if on && let Some(l) = &mut i.login && !l.on { (l.usable, l.caption) = (false, "Turn off Keep it off first.".into()); }
+        }
     };
     if let Some(g) = d.groups.iter().find(|g| g.id == id) {
         i.title = g.name.clone();
@@ -705,6 +795,38 @@ pub fn info(d: &Data, h: &History, id: &str, x: Option<&Insight>, date: &dyn Fn(
         i.remove.push(Act::Discard);
         if i.path.is_some() { i.acts.push(Act::Reveal); }
         return Some(i);
+    } else if let Some(e) = d.extensions.iter().find(|e| e.id == id) {
+        i.title = e.name.clone();
+        i.about = e.about.clone();
+        i.fact("Browser", if e.profile.is_empty() || e.profile == "Default" { e.browser.clone() } else { format!("{}, profile {}", e.browser, e.profile) });
+        match e.on { Some(on) => i.fact("Turned on", if on { "Yes" } else { "No" }), None => i.full("Turned on", "Can’t be seen", "The browser keeps this to itself.", Tone::Dim) }
+        match e.from_store {
+            _ if e.bundled => i.fact("Came from", "The browser itself"),
+            Some(true) => i.fact("Came from", "The browser’s store"),
+            Some(false) => i.full("Came from", "Not from a store", "Nobody reviewed it. That’s normal only for extensions you’re making yourself.", Tone::Warn),
+            None => i.fact("Came from", grouping::outer_app(&e.path).map(|a| format!("Comes with {}", grouping::app_name(&a))).unwrap_or_default()),
+        }
+        if e.every_site { i.full("Websites", "Every website", "It can read and change what you see on every page, including what you type. Ad blockers and password managers need this too.", Tone::Warn); }
+        else { i.full("Websites", list(&e.sites, 4), e.sites.join("\n"), Tone::Plain); }
+        i.full("It can also", capital(&e.powers.join(", ")), "", Tone::Plain);
+        i.fact("Version", e.version.clone());
+        if let Some(t) = e.installed { i.fact("Installed", date(t)); }
+        i.note = if e.browser == "Safari" { "Turn it off in Safari’s settings, under Extensions. To remove it, uninstall the app it comes with.".into() }
+            else { format!("Only {} can turn it off or remove it for good. Removed files would come back.", e.browser) };
+        i.acts.push(Act::Browser);
+        i.path = Some(e.path.clone());
+    } else if let Some((key, k)) = id.strip_prefix("keep:").and_then(|n| h.kept().get_key_value(n)) {
+        i.title = k.name.clone();
+        i.path = k.app.clone();
+        i.note = "It’s stopped whenever it comes back, and you’re told. This works while Login Control is open.".into();
+        i.fact("Kept off since", date(k.since as i64));
+        i.fact("Stopped", if k.times == 0 { "Never, it hasn’t come back".into() } else { count(k.times as usize, "time") });
+        if let Some(l) = k.last { i.fact("Last stopped", date(l as i64)); }
+        i.fact("Identifier", key.split_once(':').map_or("", |k| k.1));
+        i.acts.push(Act::Allow);
+    } else if let Some(w) = d.weeks.iter().find(|w| w.id == id) {
+        i.title = w.name.clone();
+        i.note = "It isn’t running now.".into();
     } else if let Some((_, a)) = h.arrivals().into_iter().find(|(k, _)| *k == id) {
         i.title = a.name.clone();
         i.path = a.path.clone();
@@ -742,6 +864,12 @@ pub fn info(d: &Data, h: &History, id: &str, x: Option<&Insight>, date: &dyn Fn(
         }
         if let Some(a) = u.added { i.full("Installed", date(a), "When it was put where it is now. Updating or moving an app can reset this.", Tone::Plain); }
         if let Some(s) = u.size { i.full("On disk", bytes(s), "The app only. Uninstall also shows the other files it left.", Tone::Plain); }
+    }
+    if let Some(w) = d.weeks.iter().find(|w| w.id == id) {
+        let days = ["6 days ago", "5 days ago", "4 days ago", "3 days ago", "2 days ago", "Yesterday", "Last 24 hours"];
+        let tip = days.iter().zip(&w.days).map(|(n, v)| format!("{n}: {}", v.map_or("not watched".into(), |v| format!("{}% CPU", percent(v))))).collect::<Vec<_>>().join("\n");
+        i.full("Past week", format!("{}  {}% CPU", bars(&w.days), percent(w.cpu)), format!("Average over the time Login Control was open. 100% is one processor core.\n{tip}"), Tone::Plain);
+        i.full("", format!("{} on average, {} at most", bytes(w.memory), bytes(w.peak)), "Memory while it was running.", Tone::Plain);
     }
     if let Some(s) = h.first_seen(id) { i.fact("First seen", date(s as i64)); }
     if let Some(p) = i.path.clone() {
@@ -830,6 +958,29 @@ mod tests {
     }
 
     fn app(path: &str, trust: Trust) -> App { App { path: path.into(), maker: Maker { trust, name: "Maker".into(), team: None } } }
+    #[test]
+    fn keep_off_covers_a_job_or_a_whole_app_but_never_a_part_of_one() {
+        let mut job = item("job", Kind::Agent);
+        (job.app, job.program) = (None, Some("/x/tool".into()));
+        let mut d = Data { items: vec![item("helper", Kind::Agent), item("login", Kind::LoginApp), job], ..Default::default() };
+        assert!(guard(&d, "helper").is_none());
+        assert_eq!(guard(&d, "login").unwrap().0, "app:/Applications/Thing.app");
+        let (id, k) = guard(&d, "job").unwrap();
+        assert_eq!((id.as_str(), relapsed(&d, &k).len()), ("job:com.thing.agent", 2));
+        d.items[2].enabled = false;
+        d.items[0].label = Some("other".into());
+        d.items[1].label = None;
+        assert!(relapsed(&d, &k).is_empty());
+        // System-wide ones need an administrator, so nothing touches them by itself.
+        (d.items[2].enabled, d.items[2].kind) = (true, Kind::Daemon);
+        assert!(relapsed(&d, &k).is_empty());
+        let mut h = History::open(std::env::temp_dir().join(format!("lc-keep-{}.json", std::process::id())), 1);
+        h.keep_off(&id, k).unwrap();
+        let i = info(&d, &h, "job", None, &|_| "a day".into()).unwrap();
+        assert!(i.guard.as_ref().unwrap().on && i.offers(Act::Allow) && !i.offers(Act::Guard));
+        assert!(d.rows(Section::Startup, &h, false, "").iter().any(|r| r.id == "job" && r.notes.contains("Kept off")));
+        assert_eq!(d.rows(Section::Undo, &h, false, "")[0].kind, "Kept off");
+    }
     #[test]
     fn suggests_only_with_a_reason_and_never_apple_or_itself() {
         let now = actions::now() as i64;

@@ -11,9 +11,15 @@ use std::sync::OnceLock;
 
 const NEW: &str = "arrival";
 const MANY: &str = "arrivals";
+const KEPT: &str = "kept";
+const KEPT_ADMIN: &str = "kept-admin";
+
+/// Which buttons a notification gets.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Buttons { None, Arrival, Allow, StopOrAllow }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Answer { Open, Keep, Stop, Remove }
+pub enum Answer { Open, Keep, Stop, Remove, Allow }
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -30,7 +36,7 @@ define_class!(
         #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
         fn answered(&self, _c: &UNUserNotificationCenter, r: &UNNotificationResponse, done: &block2::DynBlock<dyn Fn()>) {
             let id = r.notification().request().identifier().to_string();
-            let answer = match r.actionIdentifier().to_string().as_str() { "keep" => Answer::Keep, "stop" => Answer::Stop, "remove" => Answer::Remove, _ => Answer::Open };
+            let answer = match r.actionIdentifier().to_string().as_str() { "keep" => Answer::Keep, "stop" => Answer::Stop, "remove" => Answer::Remove, "allow" => Answer::Allow, _ => Answer::Open };
             on_main(move |c| c.answer(answer, id));
             done.call(());
         }
@@ -58,21 +64,21 @@ pub fn listen() {
     let keep = act("keep", "Keep", UNNotificationActionOptions::empty());
     let stop = act("stop", "Stop", UNNotificationActionOptions::empty());
     let remove = act("remove", "Remove…", UNNotificationActionOptions::Foreground | UNNotificationActionOptions::Destructive);
+    let allow = act("allow", "Allow It Again", UNNotificationActionOptions::empty());
     let none: Retained<NSArray<NSString>> = NSArray::new();
     let kind = |id: &str, a: &[&UNNotificationAction]| UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(&ns(id), &NSArray::from_slice(a), &none, UNNotificationCategoryOptions::empty());
-    c.setNotificationCategories(&NSSet::from_retained_slice(&[kind(NEW, &[&keep, &stop, &remove]), kind(MANY, &[])]));
+    c.setNotificationCategories(&NSSet::from_retained_slice(&[kind(NEW, &[&keep, &stop, &remove]), kind(MANY, &[]), kind(KEPT, &[&allow]), kind(KEPT_ADMIN, &[&stop, &allow])]));
 }
 /// macOS asks the person once. After that this does nothing.
 pub fn ask() {
     if let Some(c) = center() { c.requestAuthorizationWithOptions_completionHandler(UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound, &RcBlock::new(|_: Bool, _| {})); }
 }
-/// `one` is false for a summary, which has no buttons because it stands for several things.
-pub fn show(id: &str, title: &str, text: &str, one: bool) {
+pub fn show(id: &str, title: &str, text: &str, b: Buttons) {
     let Some(c) = center() else { return };
     let n = UNMutableNotificationContent::new();
     n.setTitle(&ns(title));
     n.setBody(&ns(text));
-    n.setCategoryIdentifier(&ns(if one { NEW } else { MANY }));
+    n.setCategoryIdentifier(&ns(match b { Buttons::None => MANY, Buttons::Arrival => NEW, Buttons::Allow => KEPT, Buttons::StopOrAllow => KEPT_ADMIN }));
     c.addNotificationRequest_withCompletionHandler(&UNNotificationRequest::requestWithIdentifier_content_trigger(&ns(id), &n, None), None);
 }
 

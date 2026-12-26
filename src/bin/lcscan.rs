@@ -23,6 +23,9 @@ fn main() {
         }
         println!("BOOT {:?} | {} | on:{} | {:?} | {:?}", i.kind, i.name, i.enabled, i.label, i.subject());
     }
+    if std::env::args().any(|a| a == "--extensions") {
+        for e in lccore::extensions::find(&home) { println!("EXT {} | {} | on {:?} | store {:?} | all sites {} | {:?} | {} sites | {:?}", e.browser, e.name, e.on, e.from_store, e.every_site, e.powers, e.sites.len(), e.installed); }
+    }
     if std::env::args().any(|a| a == "--orphans") {
         let r = lccore::leftovers::Rules::new(&home);
         let labels: Vec<String> = startup::scan(&home, unsafe { libc::getuid() }, &[]).into_iter().filter_map(|i| i.label).collect();

@@ -52,9 +52,23 @@ pub struct Removed {
     pub files: Vec<(String, String)>,
 }
 
+/// Something that must not come back. Keyed by the identifier it has while running.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Kept {
+    pub name: String,
+    pub app: Option<String>,
+    pub label: Option<String>,
+    pub since: u64,
+    pub times: u32,
+    pub last: Option<u64>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct File {
+    kept: BTreeMap<String, Kept>,
+    /// Whether browser extensions were ever looked at. The first look is where they start from, not news.
+    extensions: bool,
     began: Option<u64>,
     seen: BTreeMap<String, Seen>,
     off: Vec<TurnedOff>,
@@ -98,6 +112,22 @@ impl History {
             if i.kind == crate::startup::Kind::LoginApp && i.app.as_deref() == Some(app) { i.enabled = on; }
         }
         self.save()
+    }
+    pub fn kept(&self) -> &BTreeMap<String, Kept> { &self.file.kept }
+    pub fn keep_off(&mut self, id: &str, k: Kept) -> std::io::Result<()> { self.file.kept.insert(id.into(), k); self.save() }
+    pub fn allow(&mut self, id: &str) -> std::io::Result<()> { self.file.kept.remove(id); self.save() }
+    pub fn came_back(&mut self, id: &str, now: u64) -> std::io::Result<()> {
+        if let Some(k) = self.file.kept.get_mut(id) { k.times += 1; k.last = Some(now); }
+        self.save()
+    }
+    /// Returns what is new since the last look.
+    pub fn record_extensions(&mut self, list: Vec<Sighting>, now: u64) -> std::io::Result<Vec<String>> {
+        // Before the very first look at the Mac there is nothing to compare with.
+        if self.file.began.is_none() { return Ok(vec![]); }
+        let first = !std::mem::replace(&mut self.file.extensions, true);
+        let r = self.record(list, now, first);
+        if first { self.save()?; }
+        r
     }
     pub fn turned_off(&self) -> &[TurnedOff] { &self.file.off }
     pub fn removed(&self) -> &[Removed] { &self.file.removed }
