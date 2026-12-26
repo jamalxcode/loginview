@@ -16,6 +16,10 @@ macOS blocks it the first time you open it. [Install](#install) says what to do.
 - **Starts at Login:** login apps, background agents, system-wide services, scheduled commands and leftover helper files.
 - **Just Appeared:** anything that wasn't there before. An eye in the menu bar counts new arrivals, and a notification lets you Keep, Stop or Remove them.
 - **What's no longer useful:** when each app was last opened, when it was installed and how much space it takes. Sort by **Last Opened** to see the oldest first. Apps you haven't opened for two months are marked **Not opened lately**.
+- **Worth Removing:** a short list of suggestions, each with its reason: apps you haven't opened for two months, apps with no sign of use for half a year, leftovers, and anything suspicious. Nothing is removed until you say so.
+- **All Apps:** every app in your Applications folders, running or not.
+- **Leftovers:** files in your Library whose app is gone. **Get App List** helps it recognise more of them.
+- **Several at once:** Command-click items, or press Command-A, then stop, turn off or remove them together. The list of files shows how much space the ticked ones take.
 - **Off & Removed:** what you turned off or uninstalled, so you can undo it.
 
 Each item has an **Open at login** switch and **Stop**, **Pause** and **Force Stop** buttons. All of them keep the app
@@ -33,6 +37,7 @@ open it at login. It doesn't list browser extensions.
 | Which app a helper or leftover belongs to, and whether it looks safe to remove | This Mac, and more reliably after **Check Online** |
 | Hidden folders, restarting by itself, using Apple's name, random-looking names | This Mac |
 | When it was last opened, installed, and its size | This Mac. macOS doesn't record every app, and its dates can miss apps that open by themselves. |
+| When it last wrote its own settings, if macOS has no date | This Mac. Not for sandboxed apps, whose files are closed to others. |
 | Whether its maker or what it starts has changed | This Mac |
 | What you let it access, such as the camera or keystrokes | This Mac, after you give Login Control Full Disk Access |
 | The servers it's connected to | This Mac. System-wide services stay hidden. |

@@ -43,14 +43,17 @@ fn curl(more: &[&str], stdin: &str) -> Result<(u32, String), String> {
 
 // MARK: Check Online
 
+/// The whole public list is downloaded, so nobody learns which app is being looked up.
+pub fn app_list(home: &str, now: u64) -> Result<(), String> {
+    if catalog::saved(home).is_some_and(|c| c.complete() && now.saturating_sub(c.at) < WEEK) { return Ok(()); }
+    let (code, body) = curl(&["https://formulae.brew.sh/api/cask.json"], "")?;
+    if code == 200 { catalog::store(home, body.as_bytes(), now) } else { Err(format!("error {code}")) }
+}
+
 /// Fills in what the app does, who runs the servers it uses, and the virus scan. Returns what didn't work.
 pub fn check(path: &str, servers: &[IpAddr], home: &str, now: u64, scan_too: bool) -> Vec<String> {
     let mut problems = vec![];
-    if catalog::saved(home).is_none_or(|c| now.saturating_sub(c.at) > WEEK) {
-        // The whole public list is downloaded, so nobody learns which app is being looked up.
-        let r = curl(&["https://formulae.brew.sh/api/cask.json"], "").and_then(|(code, body)| if code == 200 { catalog::store(home, body.as_bytes(), now) } else { Err(format!("error {code}")) });
-        if let Err(e) = r { problems.push(format!("App catalog: {e}")); }
-    }
+    if let Err(e) = app_list(home, now) { problems.push(format!("App catalog: {e}")); }
     let known = insight::saved(path).map(|c| c.owners).unwrap_or_default();
     let owners: BTreeMap<IpAddr, String> = std::thread::scope(|s| {
         let jobs: Vec<_> = servers.iter().filter(|i| insight::is_public(i) && !known.contains_key(i)).take(MOST_SERVERS).map(|ip| s.spawn(move || Some((*ip, owner(ip)?)))).collect();

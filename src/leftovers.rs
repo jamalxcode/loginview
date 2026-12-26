@@ -24,7 +24,7 @@ impl Rules {
     pub fn new(home: &str) -> Self {
         Rules { home: home.into(), library: "/Library".into(), app_folders: vec!["/Applications".into(), format!("{home}/Applications")] }
     }
-    fn places(&self) -> Vec<String> {
+    pub(crate) fn places(&self) -> Vec<String> {
         let user = ["Application Support", "Caches", "Preferences", "Containers", "Group Containers", "Logs", "Saved Application State",
                     "HTTPStorages", "WebKit", "Cookies", "Application Scripts", "LaunchAgents"];
         let shared = ["Application Support", "Caches", "Preferences", "Logs", "LaunchAgents", "LaunchDaemons", "PrivilegedHelperTools"];
@@ -91,7 +91,7 @@ impl Rules {
     }
 }
 
-fn list(dir: &str) -> Vec<String> {
+pub(crate) fn list(dir: &str) -> Vec<String> {
     std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| !n.starts_with('.')).collect()
 }
@@ -114,7 +114,7 @@ fn program_in(plist: &str) -> Option<String> {
 }
 
 /// Identifiers of the app and of the helpers packed inside it.
-fn identifiers(app: &str) -> Vec<String> {
+pub(crate) fn identifiers(app: &str) -> Vec<String> {
     let ident = |p: &str| plist::Value::from_file(format!("{p}/Contents/Info.plist")).ok()?
         .as_dictionary()?.get("CFBundleIdentifier")?.as_string().map(str::to_string);
     let mut ids: Vec<String> = ident(app).into_iter().collect();
@@ -126,7 +126,7 @@ fn identifiers(app: &str) -> Vec<String> {
     ids
 }
 
-fn size(p: &Path) -> u64 {
+pub(crate) fn size(p: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
     let Ok(m) = p.symlink_metadata() else { return 0 };
     let own = m.blocks() * 512;

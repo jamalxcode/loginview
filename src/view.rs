@@ -5,15 +5,19 @@ use lccore::history::History;
 use lccore::insight::{self, Access, Checks, Local, Quick, Usage, Scan, Seal, Signs, Subject, Verdict};
 use lccore::online::{Advice, Suggestion};
 use lccore::maker::{Maker, Trust};
+use lccore::orphans::Orphan;
 use lccore::startup::{Item, Kind};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Section { Running, Startup, New, Undo }
-pub const SECTIONS: [(Section, &str, &str); 4] = [
+pub enum Section { Running, Startup, New, Worth, Apps, Leftovers, Undo }
+pub const SECTIONS: [(Section, &str, &str); 7] = [
     (Section::Running, "Running Now", "bolt"),
     (Section::Startup, "Starts at Login", "power"),
     (Section::New, "Just Appeared", "sparkles"),
+    (Section::Worth, "Worth Removing", "lightbulb"),
+    (Section::Apps, "All Apps", "square.grid.2x2"),
+    (Section::Leftovers, "Leftovers", "shippingbox"),
     (Section::Undo, "Off & Removed", "arrow.uturn.backward"),
 ];
 
@@ -48,12 +52,33 @@ pub fn shows(s: Section, col: &str) -> bool {
         Section::Running => !matches!(col, "kind" | "status" | "date"),
         Section::Startup => matches!(col, "name" | "verdict" | "kind" | "maker" | "status" | "notes" | "opened" | "size"),
         Section::New => matches!(col, "name" | "verdict" | "kind" | "maker" | "date"),
+        Section::Worth => matches!(col, "name" | "notes" | "size"),
+        Section::Apps => matches!(col, "name" | "verdict" | "maker" | "status" | "opened" | "size" | "notes"),
+        Section::Leftovers => matches!(col, "name" | "size" | "date" | "notes"),
         Section::Undo => matches!(col, "name" | "kind" | "date"),
     }
 }
-pub fn date_title(s: Section) -> &'static str {
-    match s { Section::New => "First Seen", _ => "Date" }
+/// Titles and widths that differ from the usual ones.
+pub fn title(s: Section, col: &str) -> Option<&'static str> {
+    Some(match (s, col) { (Section::New, "date") => "First Seen", (Section::Leftovers, "date") => "Last Changed", (_, "date") => "Date", (Section::Worth, "notes") => "Why", (_, "notes") => "Notes", _ => return None })
 }
+pub fn width(s: Section, col: &str) -> f64 {
+    match (s, col) { (Section::Worth, "notes") => 430.0, (Section::Leftovers, "notes") => 330.0, (Section::Apps, "opened") => 96.0, (Section::Apps | Section::Worth | Section::Leftovers, "size") => 78.0, _ => COLUMNS.iter().find(|c| c.0 == col).map_or(100.0, |c| c.2) }
+}
+/// How each list is sorted until the person picks something else.
+pub fn order(s: Section) -> (&'static str, bool) {
+    match s { Section::Running | Section::Startup | Section::New => ("verdict", true), Section::Apps => ("opened", true), Section::Worth | Section::Leftovers => ("size", false), Section::Undo => ("date", false) }
+}
+
+/// An installed app, whether or not it's running.
+#[derive(Clone, Debug, PartialEq)]
+pub struct App { pub path: String, pub maker: Maker }
+impl App {
+    /// The same identifier it has while running, so both lists mean the same thing.
+    pub fn id(&self) -> String { format!("app:{}", grouping::stable(&self.path)) }
+}
+/// Stands for every file that's safe to call a leftover, as one suggestion.
+pub const ALL_LEFTOVERS: &str = "left:*";
 
 #[derive(Default)]
 pub struct Data {
@@ -64,6 +89,12 @@ pub struct Data {
     pub facts: HashMap<String, Quick>,
     /// By path, for the whole app a program belongs to.
     pub usage: HashMap<String, Usage>,
+    pub apps: Vec<App>,
+    pub orphans: Vec<Orphan>,
+    /// Whether the apps and leftovers have been looked through yet.
+    pub searched: bool,
+    /// Where this app is, so it never offers to remove itself.
+    pub own: Option<String>,
 }
 
 pub fn bytes(b: u64) -> String {
@@ -109,7 +140,60 @@ pub fn whole(d: &Data, id: &str) -> Option<String> {
     Some(grouping::outer_app(&p).unwrap_or(p))
 }
 
+/// Half a year without writing a single file, for an app macOS has no date for.
+const SILENT: i64 = 180 * 24 * 3600;
+fn silent(u: &Usage, now: i64) -> Option<i64> { if u.opened.is_some() { return None; } u.traced.map(|t| now - t).filter(|d| *d > SILENT).map(|d| d / 86_400) }
+
+/// Everything one removal covers.
+#[derive(Clone, Debug, Default)]
+pub struct Target { pub name: String, pub app: Option<String>, pub items: Vec<Item>, pub group: Option<Group>, pub orphans: Vec<Orphan> }
+
 impl Data {
+    pub fn app(&self, id: &str) -> Option<&App> { self.apps.iter().find(|a| a.id() == id) }
+    fn maker(&self, id: &str) -> Option<&Maker> { self.makers.get(id).or_else(|| self.app(id).map(|a| &a.maker)) }
+    fn likely(&self) -> Vec<&Orphan> { let now = actions::now() as i64; self.orphans.iter().filter(|o| o.likely(now)).collect() }
+    fn orphans_of(&self, id: &str) -> Vec<&Orphan> {
+        if id == ALL_LEFTOVERS { return self.likely(); }
+        id.strip_prefix("left:").map(|n| self.orphans.iter().filter(|o| o.name == n).collect()).unwrap_or_default()
+    }
+    /// Apple's own apps and this one stay.
+    fn removable_app(&self, a: &App) -> bool { a.maker.trust != Trust::Apple && self.own.as_deref() != Some(&a.path) }
+    pub fn target(&self, id: &str) -> Option<Target> {
+        let orphans: Vec<Orphan> = self.orphans_of(id).into_iter().cloned().collect();
+        if !orphans.is_empty() { return Some(Target { name: if orphans.len() == 1 { orphans[0].name.clone() } else { "Leftovers".into() }, orphans, ..Default::default() }); }
+        if let Some(g) = self.groups.iter().find(|g| g.id == id) {
+            if actions::protected(g) { return None; }
+            return Some(Target { name: g.name.clone(), app: g.app.clone(), items: grouping::items_for(g, &self.items).into_iter().cloned().collect(), group: Some(g.clone()), orphans });
+        }
+        if let Some(i) = self.items.iter().find(|i| i.id == id && !is_apple(i) && i.kind != Kind::Cron) {
+            let items = match &i.app { Some(_) => self.items.iter().filter(|x| x.app == i.app).cloned().collect(), None => vec![i.clone()] };
+            return Some(Target { name: i.app.as_deref().map(grouping::app_name).unwrap_or(i.name.clone()), app: i.app.clone(), items, group: self.running(i).filter(|g| !actions::protected(g)).cloned(), orphans });
+        }
+        let a = self.app(id).filter(|a| self.removable_app(a))?;
+        Some(Target { name: grouping::app_name(&a.path), app: Some(a.path.clone()), items: self.items.iter().filter(|i| i.app.as_ref() == Some(&a.path)).cloned().collect(), group: None, orphans })
+    }
+    /// What could go, each with a reason that can be checked. Nothing gets in on a missing date alone.
+    pub fn worth(&self, h: &History, now: i64) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = vec![];
+        for a in self.apps.iter().filter(|a| self.removable_app(a)) {
+            let id = a.id();
+            let suspicious = self.verdict(h, &id).filter(|v| v.0 == Verdict::Suspicious).map(|v| format!("Suspicious: {}", v.1.trim_end_matches('.')));
+            let running = self.groups.iter().any(|g| g.id == id);
+            let starts = self.items.iter().any(|i| i.enabled && i.app.as_ref() == Some(&a.path));
+            let Some(u) = self.usage.get(&a.path) else { if let Some(w) = suspicious { out.push((id, w)); } continue };
+            let idle = stale(u.opened, now).map(|d| format!("Not opened for {d} days{}", if running { ", but still running" } else if starts { ", but still starts at login" } else { "" }))
+                .or_else(|| silent(u, now).filter(|_| !running && !starts).map(|d| format!("No sign of use for {d} days")));
+            if let Some(w) = suspicious.or(idle) { out.push((id, w)); }
+        }
+        let extra: Vec<&String> = self.groups.iter().filter(|g| !actions::protected(g)).map(|g| &g.id).chain(self.items.iter().filter(|i| !is_apple(i)).map(|i| &i.id)).collect();
+        for id in extra {
+            if out.iter().any(|o| o.0 == *id) { continue; }
+            if let Some((Verdict::Suspicious, why)) = self.verdict(h, id) { out.push((id.clone(), format!("Suspicious: {}", why.trim_end_matches('.')))); }
+        }
+        let left = self.likely().len();
+        if left > 0 { out.push((ALL_LEFTOVERS.into(), format!("Files of {left} apps that are gone, unchanged for a month or more"))); }
+        out
+    }
     pub fn verdict(&self, h: &History, id: &str) -> Option<(Verdict, String)> {
         let s = subject(self, id)?;
         Some(insight::judge(&signs(self, h, id, &s, self.facts.get(&s.path)?))).map(sentence)
@@ -154,6 +238,24 @@ impl Data {
                       maker: self.makers.get(id).map(|m| m.name.clone()).unwrap_or_else(|| a.maker.clone()),
                       date: Some(a.first_seen as i64), ..Default::default() }
             }).collect(),
+            Section::Worth => self.worth(h, now).into_iter().map(|(id, why)| {
+                let t = self.target(&id).unwrap_or_default();
+                let icon = t.app.clone().or_else(|| t.items.first().and_then(|i| i.subject().map(str::to_string))).or_else(|| t.orphans.first().and_then(|o| o.files.first()).map(|f| f.0.clone())).unwrap_or_default();
+                let size = if t.orphans.is_empty() { None } else { Some(t.orphans.iter().map(Orphan::size).sum()) };
+                Row { id, name: t.name, icon, notes: why, size, ..Default::default() }
+            }).collect(),
+            Section::Apps => self.apps.iter().filter(|a| apple || !a.path.ends_with("/Safari.app")).map(|a| {
+                let id = a.id();
+                let g = self.groups.iter().find(|g| g.id == id);
+                let on = self.items.iter().any(|i| i.enabled && i.app.as_ref() == Some(&a.path));
+                Row { name: grouping::app_name(&a.path), icon: a.path.clone(), maker: a.maker.name.clone(), status: if g.is_some() { "Running" } else if on { "At login" } else { "" }.into(),
+                      notes: notes(h.is_new(&id), Some(&a.maker), &a.path, false), memory: g.map(Group::memory), id, ..Default::default() }
+            }).collect(),
+            Section::Leftovers => self.orphans.iter().map(|o| {
+                let why = if o.maker_here { "Another app here may still use it" } else if o.active(now) { "Changed this month, so check first" } else { "Its app is gone" };
+                Row { id: format!("left:{}", o.name), name: o.name.clone(), icon: o.files.first().map(|f| f.0.clone()).unwrap_or_default(), date: o.changed, size: Some(o.size()).filter(|s| *s > 0),
+                      notes: format!("{why}, {}{}", count(o.files.len(), "item"), if o.unknown_size() { ", some not measured" } else { "" }), ..Default::default() }
+            }).collect(),
             Section::Undo => {
                 let off = h.turned_off().iter().enumerate().map(|(n, t)| Row {
                     id: format!("off:{n}"), name: t.name.clone(), kind: "Turned off".into(), date: Some(t.date as i64),
@@ -165,15 +267,15 @@ impl Data {
                 off.chain(gone).collect()
             }
         };
-        if matches!(s, Section::Running | Section::Startup | Section::New) {
-            for r in &mut rows {
+        if matches!(s, Section::Running | Section::Startup | Section::New | Section::Apps | Section::Worth) {
+            for r in rows.iter_mut().filter(|r| !r.id.starts_with("left:")) {
                 if let Some(u) = whole(self, &r.id).and_then(|p| self.usage.get(&p)) {
                     (r.opened, r.size) = (u.opened, u.size);
-                    if stale(u.opened, now).is_some() { r.notes = if r.notes.is_empty() { "Not opened lately".into() } else { format!("Not opened lately, {}", r.notes) }; }
+                    if s != Section::Worth && stale(u.opened, now).is_some() { r.notes = if r.notes.is_empty() { "Not opened lately".into() } else { format!("Not opened lately, {}", r.notes) }; }
                 }
                 let Some((v, why)) = self.verdict(h, &r.id) else { r.checking = subject(self, &r.id).is_some(); continue };
                 r.verdict = Some(v);
-                if v != Verdict::Trusted && h.familiar(&r.id) == Some(&why) { r.notes = if r.notes.is_empty() { "You know this".into() } else { format!("You know this, {}", r.notes) }; }
+                if s != Section::Worth && v != Verdict::Trusted && h.familiar(&r.id) == Some(&why) { r.notes = if r.notes.is_empty() { "You know this".into() } else { format!("You know this, {}", r.notes) }; }
             }
         }
         let q = search.to_lowercase();
@@ -230,12 +332,14 @@ pub fn cell(r: &Row, key: &str, date: &dyn Fn(i64) -> String) -> String {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Act { Stop, KeepOff, Pause, Resume, Force, Uninstall, TurnOff, Settings, Known, Reveal, TurnOn, PutBack, FullList, Online, Ask, Identify, Forget }
+pub enum Act { Discard, Names, Stop, KeepOff, Pause, Resume, Force, Uninstall, TurnOff, Settings, Known, Reveal, TurnOn, PutBack, FullList, Online, Ask, Identify, Forget }
 impl Act {
-    pub const ALL: [Act; 17] = [Act::Stop, Act::KeepOff, Act::Pause, Act::Resume, Act::Force, Act::Uninstall, Act::TurnOff, Act::Settings,
+    pub const ALL: [Act; 19] = [Act::Discard, Act::Names, Act::Stop, Act::KeepOff, Act::Pause, Act::Resume, Act::Force, Act::Uninstall, Act::TurnOff, Act::Settings,
                                 Act::Known, Act::Reveal, Act::TurnOn, Act::PutBack, Act::FullList, Act::Online, Act::Ask, Act::Identify, Act::Forget];
     pub fn title(self) -> &'static str {
         match self {
+            Act::Discard => "Move to Trash…",
+            Act::Names => "Get App List…",
             Act::Stop => "Stop",
             Act::KeepOff => "Stop and Don’t Open at Login",
             Act::Pause => "Pause…",
@@ -257,6 +361,8 @@ impl Act {
     }
     pub fn help(self) -> &'static str {
         match self {
+            Act::Discard => "Lists the files first. Nothing moves until you agree.",
+            Act::Names => "Downloads Homebrew’s public list of Mac apps. Nothing about your Mac is sent.",
             Act::Stop => "Asks it to quit. It stays installed.",
             Act::KeepOff => "Quits it and turns off what starts it. It stays installed, and you can turn it back on.",
             Act::Pause => "Freezes it in place until you resume it.",
@@ -330,6 +436,38 @@ impl Info {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Insight { pub local: Local, pub checks: Checks, pub advice: Option<Advice> }
 
+/// What the inspector says when several things are selected.
+pub fn several(d: &Data, h: &History, ids: &[String]) -> Info {
+    let targets: Vec<Target> = ids.iter().filter_map(|i| d.target(i)).collect();
+    let mut i = Info { title: format!("{} selected", count(ids.len(), "item")), ..Default::default() };
+    let mut paths: Vec<String> = targets.iter().filter_map(|t| t.app.clone()).collect();
+    paths.sort();
+    paths.dedup();
+    let known: Vec<u64> = paths.iter().filter_map(|p| d.usage.get(p)?.size).chain(targets.iter().flat_map(|t| &t.orphans).map(Orphan::size)).collect();
+    if !known.is_empty() { i.full("On disk", bytes(known.iter().sum()), "Without the other files they keep. Uninstall shows those too, with the full total.", Tone::Plain); }
+    let groups = running(d, ids);
+    if !groups.is_empty() { i.full("Uses", format!("{}, {} running", bytes(groups.iter().map(|g| g.memory()).sum()), groups.len()), "", Tone::Plain); }
+    if ids.iter().any(|i| d.groups.iter().any(|g| g.id == *i) || d.items.iter().any(|x| x.id == *i) || d.app(i).is_some()) {
+        i.running = !groups.is_empty();
+        i.run = vec![Act::Stop];
+        i.run_note = if i.running { "Stopping keeps them installed.".into() } else { "None of them is running.".into() };
+        if ids.iter().flat_map(|i| login_items(d, i)).any(|x| x.enabled && can_switch(x)) { i.acts.push(Act::TurnOff); }
+    }
+    if ids.iter().any(|i| h.is_new(i)) { i.acts.push(Act::Known); }
+    if !targets.is_empty() { i.remove.push(if targets.iter().all(|t| !t.orphans.is_empty()) { Act::Discard } else { Act::Uninstall }); }
+    if targets.len() < ids.len() && !targets.is_empty() { i.note = format!("{} can’t be removed here and will be left alone.", count(ids.len() - targets.len(), "item")); }
+    i
+}
+/// What runs for these rows, each once, without the parts nobody may stop.
+pub fn running(d: &Data, ids: &[String]) -> Vec<Group> {
+    let mut out: Vec<Group> = vec![];
+    for id in ids {
+        let g = d.groups.iter().find(|g| g.id == *id).or_else(|| d.items.iter().find(|i| i.id == *id).and_then(|i| d.running(i)));
+        if let Some(g) = g.filter(|g| !actions::protected(g)) && !out.iter().any(|o| o.id == g.id) { out.push(g.clone()); }
+    }
+    out
+}
+
 /// What the inspector says in Starts at Login when nothing is selected.
 pub fn full_list_info(h: &History, date: &dyn Fn(i64) -> String) -> Info {
     let mut i = Info { title: "Full List".into(), acts: vec![Act::FullList, Act::Settings],
@@ -347,6 +485,10 @@ pub fn subject(d: &Data, id: &str) -> Option<Subject> {
         let path = g.app.clone().or_else(|| script.and_then(|i| i.program.clone())).unwrap_or_else(|| g.path.clone());
         return Some(Subject { path, label: g.label.clone(), plist: script.and_then(|i| i.plist.clone()), pids: g.procs.iter().map(|p| p.pid).collect() });
     }
+    if let Some(a) = d.app(id) {
+        if d.own.as_deref() == Some(&a.path) { return None; }
+        return Some(Subject { path: a.path.clone(), label: None, plist: None, pids: vec![] });
+    }
     let i = d.items.iter().find(|i| i.id == id && !is_apple(i))?;
     let pids = d.running(i).map(|g| g.procs.iter().map(|p| p.pid).collect()).unwrap_or_default();
     Some(Subject { path: i.subject().filter(|p| p.starts_with('/'))?.to_string(), label: i.label.clone(), plist: i.plist.clone(), pids })
@@ -356,7 +498,7 @@ pub fn subject(d: &Data, id: &str) -> Option<Subject> {
 pub fn login_items<'a>(d: &'a Data, id: &str) -> Vec<&'a Item> {
     match d.groups.iter().find(|g| g.id == id) {
         Some(g) => grouping::items_for(g, &d.items),
-        None => d.items.iter().filter(|i| i.id == id && i.kind != Kind::Leftover).collect(),
+        None => { let app = d.app(id).map(|a| &a.path); d.items.iter().filter(|i| i.kind != Kind::Leftover && (i.id == id || (app.is_some() && i.app.as_ref() == app))).collect() }
     }
 }
 pub fn can_switch(i: &Item) -> bool { matches!(actions::off_by(i), OffBy::Launchd | OffBy::LoginList) }
@@ -381,7 +523,7 @@ fn list(all: &[String], most: usize) -> String {
 fn capital(s: &str) -> String { let mut c = s.chars(); c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default() }
 
 fn signs(d: &Data, h: &History, id: &str, s: &Subject, q: &Quick) -> Signs {
-    let m = d.makers.get(id);
+    let m = d.maker(id);
     let names: Vec<&str> = [s.path.rsplit('/').next(), s.label.as_deref(), q.bundle_id.as_deref()].into_iter().flatten().collect();
     Signs {
         seal: q.seal, hidden: grouping::is_hidden(&s.path), starts: !login_items(d, id).is_empty(),
@@ -398,7 +540,8 @@ fn add_insight(i: &mut Info, x: &Insight, s: &Subject, d: &Data, h: &History, id
     let leftover = d.items.iter().any(|i| i.id == id && i.kind == Kind::Leftover);
     let signs = signs(d, h, id, s, &Quick { seal: l.seal, bundle_id: l.bundle_id.clone(), scan: c.scan });
     let (v, why) = sentence(insight::judge(&signs));
-    if v != Verdict::Trusted { i.acts.push(if h.familiar(id) == Some(&why) && !h.is_new(id) { Act::Forget } else { Act::Known }); }
+    // Only what was seen running or starting is remembered, so only that can carry the label.
+    if v != Verdict::Trusted && h.first_seen(id).is_some() { i.acts.push(if h.familiar(id) == Some(&why) && !h.is_new(id) { Act::Forget } else { Act::Known }); }
     i.verdict = Some((v, why));
 
     if let Some(a) = &l.about { i.about = a.text.clone(); }
@@ -484,7 +627,7 @@ fn add_insight(i: &mut Info, x: &Insight, s: &Subject, d: &Data, h: &History, id
 pub fn info(d: &Data, h: &History, id: &str, x: Option<&Insight>, date: &dyn Fn(i64) -> String) -> Option<Info> {
     let maker = |id: &str| {
         let admin = x.and_then(|x| x.checks.admin.as_ref()).map(|a| &a.maker);
-        admin.or(d.makers.get(id)).map(|m| match &m.team { Some(t) => (m.name.clone(), format!("Team {t}")), None => (m.name.clone(), String::new()) })
+        admin.or(d.maker(id)).map(|m| match &m.team { Some(t) => (m.name.clone(), format!("Team {t}")), None => (m.name.clone(), String::new()) })
     };
     let mut i = Info::default();
     let controls = |i: &mut Info, g: Option<&Group>| {
@@ -528,6 +671,40 @@ pub fn info(d: &Data, h: &History, id: &str, x: Option<&Insight>, date: &dyn Fn(
             if s.kind != Kind::Cron { i.remove.push(Act::Uninstall); }
             if let (Some(x), Some(s)) = (x, subject(d, id)) { add_insight(&mut i, x, &s, d, h, id, date); }
         }
+    } else if let Some(a) = d.app(id) {
+        i.title = grouping::app_name(&a.path);
+        i.path = Some(a.path.clone());
+        if let Some((m, t)) = maker(id) { i.full("Made by", m, t, Tone::Plain); }
+        if d.own.as_deref() == Some(&a.path) { i.note = "This is Login Control itself.".into(); }
+        else {
+            controls(&mut i, None);
+            if d.removable_app(a) { i.remove.push(Act::Uninstall); } else { i.note = "Apple made this, so Login Control won’t remove it. You can drag it to the Trash in Finder.".into(); }
+            if let (Some(x), Some(s)) = (x, subject(d, id)) { add_insight(&mut i, x, &s, d, h, id, date); }
+        }
+    } else if id.starts_with("left:") && !d.orphans_of(id).is_empty() {
+        let all = d.orphans_of(id);
+        let now = actions::now() as i64;
+        i.title = if id == ALL_LEFTOVERS { "Leftovers".into() } else { all[0].name.clone() };
+        let files: Vec<&(String, Option<u64>)> = all.iter().flat_map(|o| &o.files).collect();
+        if id == ALL_LEFTOVERS {
+            i.note = "Files that apps left behind after they were deleted. Nothing has changed them for at least a month, and none of their makers has another app here. Open Leftovers to go through them one by one.".into();
+            i.full("Apps", list(&all.iter().map(|o| o.name.clone()).collect::<Vec<_>>(), 6), all.iter().map(|o| o.name.clone()).collect::<Vec<_>>().join("\n"), Tone::Plain);
+        } else {
+            let o = all[0];
+            i.note = if o.maker_here { "Its app isn’t here, but other apps can share these files, so removing them is a guess.".into() }
+                else if o.active(now) { "Its app isn’t here, but something changed these files in the last month. Check what uses them before you remove them.".into() }
+                else { "Its app isn’t here, and nothing has changed these files for at least a month.".into() };
+            if let Some(f) = &o.from { i.full("Belonged to", f.clone(), "Named by Homebrew’s public app list.", Tone::Plain); }
+            i.path = o.files.first().map(|f| f.0.clone());
+            if let Some(c) = o.changed { i.fact("Last changed", date(c)); }
+        }
+        let size: u64 = files.iter().filter_map(|f| f.1).sum();
+        let hidden = files.iter().filter(|f| f.1.is_none()).count();
+        i.full("On disk", if hidden == 0 { bytes(size) } else { format!("{} or more", bytes(size)) }, if hidden == 0 { String::new() } else { format!("{} in closed folders can’t be measured. Full Disk Access in Settings allows that.", count(hidden, "item")) }, Tone::Plain);
+        i.full("Files", files.iter().take(5).map(|f| f.0.clone()).chain((files.len() > 5).then(|| format!("and {} more", files.len() - 5))).collect::<Vec<_>>().join("\n"), files.iter().map(|f| f.0.clone()).collect::<Vec<_>>().join("\n"), Tone::Plain);
+        i.remove.push(Act::Discard);
+        if i.path.is_some() { i.acts.push(Act::Reveal); }
+        return Some(i);
     } else if let Some((_, a)) = h.arrivals().into_iter().find(|(k, _)| *k == id) {
         i.title = a.name.clone();
         i.path = a.path.clone();
@@ -555,6 +732,12 @@ pub fn info(d: &Data, h: &History, id: &str, x: Option<&Insight>, date: &dyn Fn(
                 if i.note.is_empty() { i.note = format!("You haven’t opened this for {days} days. If you no longer need it, turn off Open at login or uninstall it."); }
             }
             (Some(o), None) => i.full("Last opened", date(o), TIP, Tone::Plain),
+            _ if u.traced.is_some() => {
+                i.full("Last opened", "Not recorded", "macOS has no date for this. That doesn’t mean it’s unused.", Tone::Dim);
+                let quiet = silent(u, actions::now() as i64);
+                i.full("Last active", date(u.traced.unwrap_or(0)), "When it last wrote its own settings or caches. Most apps do that each time they open.", if quiet.is_some() { Tone::Warn } else { Tone::Plain });
+                if let Some(days) = quiet && !i.running && i.note.is_empty() { i.note = format!("I see no sign that this was used in the last {days} days. If you no longer need it, uninstall it."); }
+            }
             _ => i.full("Last opened", "Not recorded", "macOS has no date for this. That doesn’t mean it’s unused.", Tone::Dim),
         }
         if let Some(a) = u.added { i.full("Installed", date(a), "When it was put where it is now. Updating or moving an app can reset this.", Tone::Plain); }
@@ -646,12 +829,36 @@ mod tests {
         std::fs::remove_file(p).unwrap();
     }
 
+    fn app(path: &str, trust: Trust) -> App { App { path: path.into(), maker: Maker { trust, name: "Maker".into(), team: None } } }
+    #[test]
+    fn suggests_only_with_a_reason_and_never_apple_or_itself() {
+        let now = actions::now() as i64;
+        let day = 86_400;
+        let mut d = Data { apps: vec![app("/Applications/Old.app", Trust::Identified), app("/Applications/Quiet.app", Trust::Identified), app("/Applications/Undated.app", Trust::Identified),
+            app("/Applications/Fresh.app", Trust::Identified), app("/Applications/Fruit.app", Trust::Apple), app("/Applications/Me.app", Trust::Identified)], own: Some("/Applications/Me.app".into()), ..Default::default() };
+        let old = Usage { opened: Some(now - 100 * day), ..Default::default() };
+        for (n, u) in [("Old", old), ("Quiet", Usage { traced: Some(now - 400 * day), ..Default::default() }), ("Undated", Usage::default()),
+                       ("Fresh", Usage { opened: Some(now - day), traced: Some(now - 400 * day), ..Default::default() }), ("Fruit", old), ("Me", old)] { d.usage.insert(format!("/Applications/{n}.app"), u); }
+        let o = |name: &str, age: i64, maker_here| Orphan { name: name.into(), files: vec![(format!("/x/{name}"), Some(10))], changed: Some(now - age * day), from: None, maker_here };
+        d.orphans = vec![o("gone", 90, false), o("busy", 3, false), o("shared", 90, true)];
+        let w = d.worth(&history(), now);
+        assert_eq!(w.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["app:/Applications/Old.app", "app:/Applications/Quiet.app", ALL_LEFTOVERS]);
+        assert_eq!(w[0].1, "Not opened for 100 days");
+        assert_eq!(d.target(ALL_LEFTOVERS).unwrap().orphans.len(), 1);
+        assert!(d.target("app:/Applications/Fruit.app").is_none() && d.target("app:/Applications/Me.app").is_none());
+        // Everything is still listed, whatever the suggestions say.
+        assert_eq!((d.rows(Section::Apps, &history(), false, "").len(), d.rows(Section::Leftovers, &history(), false, "").len()), (6, 3));
+        let i = info(&d, &history(), "app:/Applications/Old.app", None, &|_| "a day".into()).unwrap();
+        assert!(!i.running && i.offers(Act::Uninstall) && i.note.contains("100 days"));
+        let s = several(&d, &history(), &["app:/Applications/Old.app".into(), "left:gone".into(), "app:/Applications/Fruit.app".into()]);
+        assert!(s.offers(Act::Uninstall) && !s.offers(Act::Stop) && s.note.starts_with("1 item can’t"));
+    }
     #[test]
     fn only_a_known_old_date_counts_as_not_opened_lately() {
         let mut d = Data { items: vec![item("a", Kind::Agent)], ..Default::default() };
         let now = actions::now() as i64;
         let mut look = |opened| {
-            d.usage.insert("/Applications/Thing.app".into(), Usage { opened, added: None, size: Some(2048) });
+            d.usage.insert("/Applications/Thing.app".into(), Usage { opened, added: None, size: Some(2048), traced: None });
             (d.rows(Section::Startup, &history(), false, "").remove(0).notes, info(&d, &history(), "a", None, &day).unwrap())
         };
         let (n, i) = look(Some(now - 90 * 86_400));

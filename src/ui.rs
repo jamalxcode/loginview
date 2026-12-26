@@ -1,7 +1,7 @@
 //! Native AppKit front end: sidebar, table, inspector, toolbar, menu bar and alerts.
 //! Everything here runs on the main thread. Scans and actions run on worker threads and report back.
 use crate::notice::{self, Answer};
-use crate::view::{self, Act, COLUMNS, Data, Info, Insight, Row, SECTIONS, Section, Tone};
+use crate::view::{self, Act, App, COLUMNS, Target, Data, Info, Insight, Row, SECTIONS, Section, Tone};
 use dispatch2::DispatchQueue;
 use lccore::actions::{self, Problems};
 use lccore::grouping::{self, Group};
@@ -10,7 +10,7 @@ use lccore::leftovers::{Leftover, Rules};
 use lccore::startup::{self, Item, Kind};
 use lccore::insight::{self, Subject, Verdict};
 use lccore::online::{self, Key};
-use lccore::{maker, procs, update};
+use lccore::{maker, orphans, procs, update};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 thread_local!(static APP: OnceCell<Retained<Controller>> = const { OnceCell::new() });
 static BUSY: AtomicBool = AtomicBool::new(false);
 static RESCAN: AtomicBool = AtomicBool::new(true);
+/// Set when installed apps and leftovers should be looked through again.
+static SEARCH: AtomicBool = AtomicBool::new(true);
 /// The last full list the person asked for, shared with the watching thread.
 static FULL: Mutex<Vec<Item>> = Mutex::new(Vec::new());
 /// Set while the first full list is on its way in, so it doesn't count as a wave of new arrivals.
@@ -73,7 +75,12 @@ struct Views {
     empty: Retained<NSTextField>,
     status: Retained<NSStatusItem>,
     banner: Retained<NSStackView>,
+    banner_text: Retained<NSTextField>,
+    banner_button: Retained<NSButton>,
 }
+
+/// The running total in the removal sheet: each tick box with its size, and the line that shows the sum.
+struct Tally { boxes: Vec<(Retained<NSButton>, u64)>, line: Retained<NSTextField> }
 
 pub struct Ivars {
     views: OnceCell<Views>,
@@ -82,6 +89,11 @@ pub struct Ivars {
     rows: RefCell<Vec<Row>>,
     section: Cell<Section>,
     selected: RefCell<Option<String>>,
+    /// Every selected row, when there's more than one.
+    many: RefCell<Vec<String>>,
+    /// How the person sorted each list.
+    sorted: RefCell<HashMap<&'static str, (String, bool)>>,
+    tally: RefCell<Option<Tally>>,
     shown: RefCell<Option<Info>>,
     search: RefCell<String>,
     apple: Cell<bool>,
@@ -133,7 +145,12 @@ define_class!(
             if self.is_sidebar(t) { SECTIONS.len() as NSInteger } else { self.ivars().rows.borrow().len() as NSInteger }
         }
         #[unsafe(method(tableView:sortDescriptorsDidChange:))]
-        fn resort(&self, _t: &NSTableView, _old: &NSArray<NSSortDescriptor>) { self.reload(); }
+        fn resort(&self, t: &NSTableView, _old: &NSArray<NSSortDescriptor>) {
+            if self.is_sidebar(t) || self.ivars().filling.get() { return; }
+            let first = t.sortDescriptors().to_vec().into_iter().next().and_then(|d| Some((d.key()?.to_string(), d.ascending())));
+            if let Some(o) = first { self.ivars().sorted.borrow_mut().insert(self.section_name(), o); }
+            self.reload();
+        }
     }
 
     unsafe impl NSControlTextEditingDelegate for Controller {}
@@ -148,8 +165,10 @@ define_class!(
             if n.object().is_some_and(|o| Retained::as_ptr(&o).cast::<NSTableView>() == Retained::as_ptr(&v.sidebar)) {
                 if let Some(s) = SECTIONS.get(v.sidebar.selectedRow() as usize) { self.go(s.0); }
             } else {
-                let id = self.ivars().rows.borrow().get(v.table.selectedRow() as usize).map(|r| r.id.clone());
-                *self.ivars().selected.borrow_mut() = id;
+                let picked = v.table.selectedRowIndexes();
+                let ids: Vec<String> = self.ivars().rows.borrow().iter().enumerate().filter(|(n, _)| picked.containsIndex(*n)).map(|(_, r)| r.id.clone()).collect();
+                *self.ivars().selected.borrow_mut() = if ids.len() == 1 { ids.first().cloned() } else { None };
+                *self.ivars().many.borrow_mut() = if ids.len() > 1 { ids } else { vec![] };
                 self.refresh_details();
             }
         }
@@ -188,7 +207,7 @@ define_class!(
             }
         }
         #[unsafe(method(rescan:))]
-        fn rescan(&self, _s: Option<&AnyObject>) { RESCAN.store(true, Ordering::SeqCst); }
+        fn rescan(&self, _s: Option<&AnyObject>) { SEARCH.store(true, Ordering::SeqCst); RESCAN.store(true, Ordering::SeqCst); }
         #[unsafe(method(toggleApple:))]
         fn toggle_apple(&self, _s: Option<&AnyObject>) { self.ivars().apple.set(!self.ivars().apple.get()); self.reload(); }
         #[unsafe(method(knowAll:))]
@@ -205,6 +224,8 @@ define_class!(
                 if let Ok(s) = i.downcast::<NSSearchToolbarItem>() { s.beginSearchInteraction(); }
             }
         }
+        #[unsafe(method(ticked:))]
+        fn ticked(&self, _s: Option<&AnyObject>) { self.add_up(); }
         #[unsafe(method(loginSwitch:))]
         fn login_switch(&self, s: &NSSwitch) { self.flip_login(s.state() == NSControlStateValueOn); }
         #[unsafe(method(openAtLogin:))]
@@ -311,7 +332,7 @@ impl Controller {
         let path = std::env::var_os("LC_HISTORY").map_or(path, Into::into);
         let this = Self::alloc(mtm).set_ivars(Ivars {
             views: OnceCell::new(), data: RefCell::default(), history: RefCell::new(History::open(path, actions::now())), rows: RefCell::default(),
-            section: Cell::new(Section::Running), selected: RefCell::default(), shown: RefCell::default(), search: RefCell::default(),
+            section: Cell::new(Section::Running), selected: RefCell::default(), many: RefCell::default(), sorted: RefCell::default(), tally: RefCell::default(), shown: RefCell::default(), search: RefCell::default(),
             apple: Cell::new(false), filling: Cell::new(false), scanned: Cell::new(false),
             insights: RefCell::default(), looking: RefCell::default(), flipped: RefCell::default(), settings: OnceCell::new(), waiting: RefCell::default(), arrived: RefCell::default(),
         });
@@ -323,7 +344,7 @@ impl Controller {
             let busy = BUSY.load(Ordering::SeqCst);
             let shown = self.ivars().shown.borrow();
             let a = Act::ALL.get(m.tag() as usize);
-            if a == Some(&Act::FullList) { return !busy; }
+            if matches!(a, Some(Act::FullList | Act::Names)) { return !busy; }
             return a.is_some_and(|a| shown.as_ref().is_some_and(|i| i.offers(*a)) && (!busy || matches!(a, Act::Reveal | Act::Settings | Act::Known | Act::Forget)));
         }
         if action == Some(sel!(toggleApple:)) {
@@ -355,7 +376,7 @@ impl Controller {
         table.setStyle(NSTableViewStyle::Inset);
         table.setUsesAlternatingRowBackgroundColors(true);
         table.setRowHeight(24.0);
-        table.setAllowsMultipleSelection(false);
+        table.setAllowsMultipleSelection(true);
         table.setColumnAutoresizingStyle(NSTableViewColumnAutoresizingStyle::FirstColumnOnlyAutoresizingStyle);
         for (id, title, width) in COLUMNS {
             let c = NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), &ns(id));
@@ -388,7 +409,8 @@ impl Controller {
         let get = unsafe { NSButton::buttonWithTitle_target_action(&ns(Act::FullList.title()), Some(self), Some(sel!(act:)), mtm) };
         get.setTag(Act::ALL.iter().position(|x| *x == Act::FullList).unwrap_or(99) as NSInteger);
         get.setToolTip(Some(&ns(Act::FullList.help())));
-        let banner = bar_of(&label("Ordinary apps that open at login are missing from this list. macOS only shows them after you approve it once.", &small, &NSColor::labelColor(), mtm), &get);
+        let banner_text = label("", &small, &NSColor::labelColor(), mtm);
+        let banner = bar_of(&banner_text, &get);
         // Hidden bars take no room in a stack.
         let column = stack(mtm, 0.0);
         column.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -450,7 +472,7 @@ impl Controller {
         menu.setDelegate(Some(ProtocolObject::from_ref(self)));
         status.setMenu(Some(&menu));
 
-        let _ = self.ivars().views.set(Views { window, sidebar, table, details, empty, status, banner });
+        let _ = self.ivars().views.set(Views { window, sidebar, table, details, empty, status, banner, banner_text, banner_button: get });
         let v = self.ivars().views.get().expect("just set");
         unsafe {
             for t in [&v.sidebar, &v.table] {
@@ -458,7 +480,6 @@ impl Controller {
                 t.setDelegate(Some(ProtocolObject::from_ref(self)));
             }
         }
-        v.table.setSortDescriptors(&NSArray::from_retained_slice(&[NSSortDescriptor::sortDescriptorWithKey_ascending(Some(&ns("verdict")), true)]));
         v.sidebar.reloadData();
         v.sidebar.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(0), false);
         self.go(Section::Running);
@@ -519,6 +540,7 @@ impl Controller {
         m.addItem(&NSMenuItem::separatorItem(mtm));
         self.add_act(&m, Act::PutBack, "");
         self.add_act(&m, Act::Uninstall, "\u{8}");
+        self.add_act(&m, Act::Discard, "");
         m
     }
     fn build_menus(&self, mtm: MainThreadMarker) {
@@ -558,6 +580,7 @@ impl Controller {
         line(&m);
         self.add(&m, "Check Again", Some(sel!(rescan:)), "r", true);
         self.add_act(&m, Act::FullList, "");
+        self.add_act(&m, Act::Names, "");
         self.add(&m, "Show Parts of macOS", Some(sel!(toggleApple:)), "", true);
         self.add(&m, "I Know Everything New", Some(sel!(knowAll:)), "", true);
         line(&m);
@@ -671,15 +694,25 @@ impl Controller {
         let Some(v) = self.ivars().views.get() else { return };
         self.ivars().section.set(s);
         *self.ivars().selected.borrow_mut() = None;
+        self.ivars().many.borrow_mut().clear();
         v.window.setTitle(&ns(SECTIONS.iter().find(|x| x.0 == s).map_or("", |x| x.1)));
         for c in v.table.tableColumns().to_vec() {
             let id = c.identifier().to_string();
             c.setHidden(!view::shows(s, &id));
-            if id == "date" { c.setTitle(&ns(view::date_title(s))); }
-            if let Some(x) = COLUMNS.iter().find(|x| x.0 == id) { c.setWidth(x.2); }
+            if let Some(t) = view::title(s, &id) { c.setTitle(&ns(t)); }
+            c.setWidth(view::width(s, &id));
         }
+        let (key, up) = self.order();
+        self.ivars().filling.set(true);
+        v.table.setSortDescriptors(&NSArray::from_retained_slice(&[NSSortDescriptor::sortDescriptorWithKey_ascending(Some(&ns(&key)), up)]));
+        self.ivars().filling.set(false);
         self.fit_columns(v);
         self.reload();
+    }
+
+    fn section_name(&self) -> &'static str { let s = self.ivars().section.get(); SECTIONS.iter().find(|x| x.0 == s).map_or("", |x| x.1) }
+    fn order(&self) -> (String, bool) {
+        self.ivars().sorted.borrow().get(self.section_name()).cloned().unwrap_or_else(|| { let o = view::order(self.ivars().section.get()); (o.0.into(), o.1) })
     }
 
     fn fit_columns(&self, v: &Views) {
@@ -696,19 +729,36 @@ impl Controller {
         let iv = self.ivars();
         let s = iv.section.get();
         let mut rows = iv.data.borrow().rows(s, &iv.history.borrow(), iv.apple.get(), &iv.search.borrow());
-        let order = v.table.sortDescriptors().to_vec().into_iter().filter_map(|d| Some((d.key()?.to_string(), d.ascending()))).find(|(k, _)| view::shows(s, k));
-        let (key, up) = order.unwrap_or(match s { Section::Running => ("memory".into(), false), Section::Startup => ("name".into(), true), _ => ("date".into(), false) });
+        let (key, up) = self.order();
         view::sort(&mut rows, &key, up);
 
         let total = rows.len();
         let memory: u64 = rows.iter().filter_map(|r| r.memory).sum();
-        v.banner.setHidden(s != Section::Startup || iv.history.borrow().full().is_some() || !iv.scanned.get());
+        let ask = match s {
+            Section::Startup if iv.scanned.get() && iv.history.borrow().full().is_none() => Some((Act::FullList, "Ordinary apps that open at login are missing from this list. macOS only shows them after you approve it once.")),
+            Section::Leftovers if insight::catalog::saved(&home()).is_none_or(|c| !c.complete()) => Some((Act::Names, "Some folders carry only an app’s name. The public list of Mac apps helps recognise those, and nothing about your Mac is sent.")),
+            _ => None,
+        };
+        v.banner.setHidden(ask.is_none());
+        if let Some((a, text)) = ask {
+            v.banner_text.setStringValue(&ns(text));
+            v.banner_button.setTitle(&ns(a.title()));
+            v.banner_button.setToolTip(Some(&ns(a.help())));
+            v.banner_button.setTag(Act::ALL.iter().position(|x| *x == a).unwrap_or(99) as NSInteger);
+        }
         let mut sub = view::count(total, "item");
         if s == Section::Running { sub += &format!(", {} of memory", view::bytes(memory)); }
-        let hint = if total > 0 { String::new() } else if !iv.scanned.get() { sub = "Checking…".into(); "Looking at what runs on this Mac…".into() }
+        if matches!(s, Section::Apps | Section::Leftovers | Section::Worth) {
+            let size: u64 = rows.iter().filter_map(|r| r.size).sum();
+            if size > 0 { sub += &format!(", {}", view::bytes(size)); }
+        }
+        let waiting = matches!(s, Section::Apps | Section::Leftovers | Section::Worth) && !iv.data.borrow().searched;
+        if waiting { sub = "Checking…".into(); }
+        let hint = if total > 0 { String::new() } else if waiting { "Looking through your apps…".into() } else if !iv.scanned.get() { sub = "Checking…".into(); "Looking at what runs on this Mac…".into() }
             else if !iv.search.borrow().is_empty() { "No matches".into() }
             else { match s {
                 Section::New => format!("Nothing new.\nWatching since {}. Anything that shows up later appears here.", iv.history.borrow().began().map(|b| date_text(b as i64)).unwrap_or_default()),
+                Section::Worth => "Nothing stands out.\nApps you haven’t opened for two months, leftovers and anything suspicious show up here.".into(),
                 Section::Undo => "What you turn off or uninstall is kept here, so you can undo it.".into(),
                 _ => "Nothing to show".into(),
             } };
@@ -717,14 +767,15 @@ impl Controller {
         v.empty.setStringValue(&ns(&hint));
 
         let want = iv.selected.borrow().clone();
-        let index = want.and_then(|w| rows.iter().position(|r| r.id == w));
+        let many = iv.many.borrow().clone();
+        let index: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| want.as_ref() == Some(&r.id) || many.contains(&r.id)).map(|(n, _)| n).collect();
+        // Rows that are gone, or that a search filters out, are no longer part of the selection.
+        if !many.is_empty() { iv.many.borrow_mut().retain(|m| rows.iter().any(|r| r.id == *m)); }
         *iv.rows.borrow_mut() = rows;
         iv.filling.set(true);
         v.table.reloadData();
-        match index {
-            Some(i) => v.table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(i), false),
-            None => unsafe { v.table.deselectAll(None) },
-        }
+        if index.is_empty() { unsafe { v.table.deselectAll(None) } }
+        for (n, i) in index.iter().enumerate() { v.table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(*i), n > 0); }
         iv.filling.set(false);
         self.refresh_details();
     }
@@ -739,6 +790,7 @@ impl Controller {
                 let x = iv.insights.borrow();
                 view::info(&iv.data.borrow(), &iv.history.borrow(), id, x.get(id).map(|x| &x.0), &date_text)
             }
+            None if !iv.many.borrow().is_empty() => Some(view::several(&iv.data.borrow(), &iv.history.borrow(), &iv.many.borrow())),
             None if iv.section.get() == Section::Startup => Some(view::full_list_info(&iv.history.borrow(), &date_text)),
             None => None,
         };
@@ -763,7 +815,7 @@ impl Controller {
             b.widthAnchor().constraintEqualToAnchor(&v.details.widthAnchor()).setActive(true);
         };
         match &new {
-            None => put(&label("Select something to see what it is and what you can do with it.", &normal, &second, mtm)),
+            None => put(&label("Select something to see what it is and what you can do with it.\n\nTo choose several, hold Command and click them, or press Command-A for all.", &normal, &second, mtm)),
             Some(i) => {
                 put(&label(&i.title, &NSFont::boldSystemFontOfSize(16.0), &first, mtm));
                 if let Some((verdict, why)) = &i.verdict {
@@ -858,7 +910,7 @@ impl Controller {
             b.setTag(Act::ALL.iter().position(|x| x == a).unwrap_or(99) as NSInteger);
             b.setEnabled(enabled);
             b.setToolTip(Some(&ns(a.help())));
-            if matches!(a, Act::Force | Act::Uninstall) { b.setHasDestructiveAction(true); }
+            if matches!(a, Act::Force | Act::Uninstall | Act::Discard) { b.setHasDestructiveAction(true); }
             let w = b.fittingSize().width + 6.0;
             if row.is_none() || room < w {
                 let r = NSStackView::new(mtm);
@@ -1082,6 +1134,7 @@ impl Controller {
         let s = if self.ivars().history.borrow().is_new(id) { Section::New } else if self.ivars().data.borrow().items.iter().any(|i| i.id == id) { Section::Startup } else { Section::Running };
         if let Some(n) = SECTIONS.iter().position(|x| x.0 == s) { v.sidebar.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(n), false); }
         *self.ivars().selected.borrow_mut() = Some(id.to_string());
+        self.ivars().many.borrow_mut().clear();
         self.reload();
     }
     /// Says what arrived. A trusted app that was simply opened stays quiet and only shows in Just Appeared.
@@ -1161,6 +1214,40 @@ impl Controller {
                 *LAST.lock().unwrap() = Some((wholes, Instant::now()));
             }
             JUDGING.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// Everything that's installed, and what deleted apps left. Slower, so only now and then or after a change.
+    fn search_all(&self) {
+        static SEARCHING: AtomicBool = AtomicBool::new(false);
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let due = SEARCH.load(Ordering::SeqCst) || LAST.lock().unwrap().is_none_or(|t| t.elapsed() > Duration::from_secs(600));
+        if !due || SEARCHING.swap(true, Ordering::SeqCst) { return; }
+        SEARCH.store(false, Ordering::SeqCst);
+        let labels: Vec<String> = self.ivars().data.borrow().items.iter().filter_map(|i| i.label.clone()).collect();
+        std::thread::spawn(move || {
+            let found = orphans::apps(&rules());
+            let apps: Vec<App> = each(&found, maker::of).into_iter().map(|(path, maker)| App { path, maker }).collect();
+            let own = update::this_app().ok().map(|p| p.to_string_lossy().into_owned());
+            let here = orphans::Installed::find(&rules(), &labels);
+            let left = orphans::find(&rules(), &here, insight::catalog::saved(&home()).as_deref(), insight::has_full_disk_access());
+            let usage = each(&found, insight::usage);
+            on_main(move |c| {
+                { let mut d = c.ivars().data.borrow_mut(); (d.apps, d.orphans, d.own, d.searched) = (apps, left, own, true); d.usage.extend(usage); }
+                c.reload();
+            });
+            *LAST.lock().unwrap() = Some(Instant::now());
+            SEARCHING.store(false, Ordering::SeqCst);
+            // Checking a big app's signature reads all of it, so it happens one sweep at a time, and an unchanged app keeps its last answer.
+            static SWEEPING: AtomicBool = AtomicBool::new(false);
+            if SWEEPING.swap(true, Ordering::SeqCst) { return; }
+            let known = insight::remembered();
+            let facts = each(&found, |p| known.get(p).cloned().unwrap_or_else(|| insight::quick(p)));
+            on_main(move |c| { let mut d = c.ivars().data.borrow_mut(); for (p, q) in facts { d.facts.entry(p).or_insert(q); } drop(d); c.reload(); });
+            insight::remember_all();
+            #[cfg(debug_assertions)]
+            println!("swept");
+            SWEEPING.store(false, Ordering::SeqCst);
         });
     }
 
@@ -1246,7 +1333,53 @@ impl Controller {
 
     // MARK: Doing things
 
+    /// The same action for every selected row.
+    fn perform_many(&self, a: Act, ids: Vec<String>) {
+        let iv = self.ivars();
+        match a {
+            Act::Stop => { let all = view::running(&iv.data.borrow(), &ids); work(move || (all.iter().flat_map(|g| actions::stop(g, false)).collect(), vec![])); }
+            Act::TurnOff => {
+                let mut items: Vec<Item> = vec![];
+                { let d = iv.data.borrow(); for i in ids.iter().flat_map(|i| view::login_items(&d, i)).filter(|i| i.enabled && view::can_switch(i)) { if !items.iter().any(|x| x.id == i.id) { items.push(i.clone()); } } }
+                work(move || turn_all_off(&items));
+            }
+            Act::Known => for i in ids.iter().filter(|i| iv.history.borrow().is_new(i)).cloned().collect::<Vec<_>>() { self.set_familiar(&i, true); },
+            Act::Uninstall | Act::Discard => self.remove(ids),
+            _ => {}
+        }
+    }
+    fn remove(&self, ids: Vec<String>) {
+        let mut targets: Vec<Target> = vec![];
+        for t in ids.iter().filter_map(|i| self.ivars().data.borrow().target(i)) {
+            // An app and its own helper can both be selected.
+            if t.app.is_none() || !targets.iter().any(|x| x.app == t.app) { targets.push(t); }
+        }
+        if targets.is_empty() { return; }
+        begin(move || {
+            let now = actions::now() as i64;
+            let mut taken: std::collections::HashSet<String> = Default::default();
+            let list: Vec<(Target, Vec<Leftover>)> = targets.into_iter().map(|t| {
+                let mut files = if t.orphans.is_empty() { rules().find(t.app.as_deref(), &t.name, &t.items) } else {
+                    t.orphans.iter().flat_map(|o| o.files.iter().map(|f| Leftover { path: f.0.clone(), certain: o.likely(now), size: f.1.unwrap_or(0),
+                        why: if o.maker_here { "Another app may still use it" } else if o.active(now) { "Changed in the last month" } else { "Its app is gone" } })).collect()
+                };
+                files.retain(|f| taken.insert(f.path.clone()));
+                (t, files)
+            }).collect();
+            on_main(move |c| c.confirm_uninstall(list));
+        });
+    }
+    /// Shows how much space the ticked files take.
+    fn add_up(&self) {
+        let t = self.ivars().tally.borrow();
+        let Some(t) = &*t else { return };
+        let on: Vec<u64> = t.boxes.iter().filter(|b| b.0.state() == NSControlStateValueOn).map(|b| b.1).collect();
+        t.line.setStringValue(&ns(&format!("{} ticked, {}", view::count(on.len(), "item"), view::bytes(on.iter().sum()))));
+    }
+
     fn perform(&self, a: Act) {
+        let many = self.ivars().many.borrow().clone();
+        if !many.is_empty() && !matches!(a, Act::FullList | Act::Names) { return self.perform_many(a, many); }
         let id = self.ivars().selected.borrow().clone().unwrap_or_default();
         self.perform_on(a, id);
     }
@@ -1257,6 +1390,11 @@ impl Controller {
         // Stopping something in Starts at Login means stopping whatever it started.
         let running = group.clone().or_else(|| { let d = iv.data.borrow(); item.as_ref().and_then(|i| d.running(i).cloned()) });
         match a {
+            Act::Names => begin(|| {
+                let r = online::app_list(&home(), actions::now());
+                SEARCH.store(true, Ordering::SeqCst);
+                on_main(move |c| if let Err(e) = r { c.tell("The app list didn’t download", &e); });
+            }),
             Act::Online => if let Some(s) = view::subject(&iv.data.borrow(), &id) { self.check_online(id, s) },
             Act::Ask => self.ask_claude(id),
             Act::Identify => if let Some(s) = view::subject(&iv.data.borrow(), &id) {
@@ -1361,6 +1499,7 @@ impl Controller {
                 if let Some(r) = r {
                     begin(move || {
                         let (p, rest) = actions::put_back(&r);
+                        SEARCH.store(true, Ordering::SeqCst);
                         on_main(move |c| {
                             let s = c.ivars().history.borrow_mut().update_removed(&r, rest);
                             c.saved(s);
@@ -1371,58 +1510,60 @@ impl Controller {
                     });
                 }
             }
-            Act::Uninstall => {
-                let d = iv.data.borrow();
-                let (name, app, items, group) = match (group, item) {
-                    (Some(g), _) => (g.name.clone(), g.app.clone(), grouping::items_for(&g, &d.items).into_iter().cloned().collect::<Vec<_>>(), Some(g)),
-                    (_, Some(i)) => {
-                        let items = match &i.app { Some(_) => d.items.iter().filter(|x| x.app == i.app).cloned().collect(), None => vec![i.clone()] };
-                        (i.app.as_deref().map(grouping::app_name).unwrap_or(i.name.clone()), i.app.clone(), items, d.running(&i).cloned())
-                    }
-                    _ => return,
-                };
-                drop(d);
-                begin(move || {
-                    let files = rules().find(app.as_deref(), &name, &items);
-                    on_main(move |c| c.confirm_uninstall(name, files, items, group));
-                });
-            }
+            Act::Uninstall | Act::Discard => self.remove(vec![id]),
         }
     }
 
-    fn confirm_uninstall(&self, name: String, files: Vec<Leftover>, items: Vec<Item>, group: Option<Group>) {
+    fn confirm_uninstall(&self, all: Vec<(Target, Vec<Leftover>)>) {
         let mtm = self.mtm();
-        if files.is_empty() {
-            return self.tell(&format!("I can’t remove “{name}” safely"), "Its files are outside the folders this app may touch. Use Show in Finder to look at them yourself.");
+        let (small, second) = (NSFont::systemFontOfSize(NSFont::smallSystemFontSize()), NSColor::secondaryLabelColor());
+        let orphans = all.iter().all(|t| !t.0.orphans.is_empty());
+        let one = if all.len() == 1 { all[0].0.name.clone() } else { String::new() };
+        if all.iter().all(|t| t.1.is_empty()) {
+            let what = if one.is_empty() { "these".into() } else { format!("“{one}”") };
+            return self.tell(&format!("I can’t remove {what} safely"), "The files are outside the folders this app may touch. Use Show in Finder to look at them yourself.");
         }
         let list = stack(mtm, 8.0);
-        let mut boxes = vec![];
+        let mut boxes: Vec<Vec<Retained<NSButton>>> = vec![];
         let short = home();
-        for f in &files {
-            let (folder, name_of) = f.path.rsplit_once('/').unwrap_or(("", &f.path));
-            let b = unsafe { NSButton::checkboxWithTitle_target_action(&ns(name_of), None, None, mtm) };
-            b.setState(if f.certain { NSControlStateValueOn } else { NSControlStateValueOff });
-            b.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
-            b.setToolTip(Some(&ns(&f.path)));
-            b.widthAnchor().constraintEqualToConstant(420.0).setActive(true);
-            let pair = stack(mtm, 1.0);
-            pair.addArrangedSubview(&b);
-            pair.addArrangedSubview(&label(&format!("{}, {}. In {}", f.why, view::bytes(f.size), folder.replacen(&short, "~", 1)), &NSFont::systemFontOfSize(NSFont::smallSystemFontSize()), &NSColor::secondaryLabelColor(), mtm));
-            list.addArrangedSubview(&pair);
-            boxes.push(b);
+        for (t, files) in &all {
+            if all.len() > 1 { list.addArrangedSubview(&label(&if files.is_empty() { format!("{}: can’t be removed here", t.name) } else { t.name.clone() }, &NSFont::boldSystemFontOfSize(12.0), &NSColor::labelColor(), mtm)); }
+            let mut mine = vec![];
+            for f in files {
+                let (folder, name_of) = f.path.rsplit_once('/').unwrap_or(("", &f.path));
+                let b = unsafe { NSButton::checkboxWithTitle_target_action(&ns(name_of), Some(self), Some(sel!(ticked:)), mtm) };
+                b.setState(if f.certain { NSControlStateValueOn } else { NSControlStateValueOff });
+                b.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+                b.setToolTip(Some(&ns(&f.path)));
+                b.widthAnchor().constraintEqualToConstant(420.0).setActive(true);
+                let pair = stack(mtm, 1.0);
+                pair.addArrangedSubview(&b);
+                let size = if t.orphans.iter().flat_map(|o| &o.files).any(|x| x.0 == f.path && x.1.is_none()) { "size not measured".into() } else { view::bytes(f.size) };
+                pair.addArrangedSubview(&label(&format!("{}, {size}. In {}", f.why, folder.replacen(&short, "~", 1)), &small, &second, mtm));
+                list.addArrangedSubview(&pair);
+                mine.push(b);
+            }
+            boxes.push(mine);
         }
         let scroll = top_scroll(&list, 10.0, mtm);
         scroll.setBorderType(NSBorderType::BezelBorder);
-        scroll.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(460.0, 230.0)));
-        let a = self.alert(&format!("Uninstall “{name}”?"),
-            "Ticked items move to the Trash, and you can put them back. Unticked items only might belong to it, so check them first. It will be stopped before anything moves.",
-            Some(("Move to Trash", true)));
-        a.setAccessoryView(Some(&scroll));
+        scroll.setFrame(NSRect::new(NSPoint::new(0.0, 24.0), NSSize::new(460.0, 250.0)));
+        let line = label("", &NSFont::systemFontOfSize(12.0), &NSColor::labelColor(), mtm);
+        line.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(460.0, 18.0)));
+        let both = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(460.0, 274.0)));
+        both.addSubview(&scroll);
+        both.addSubview(&line);
+        *self.ivars().tally.borrow_mut() = Some(Tally { boxes: boxes.iter().flatten().cloned().zip(all.iter().flat_map(|t| &t.1).map(|f| f.size)).collect(), line });
+        self.add_up();
+        let title = match (orphans, one.is_empty()) { (true, true) => "Remove these leftovers?".into(), (true, false) if one == "Leftovers" => "Remove these leftovers?".into(), (true, false) => format!("Remove what “{one}” left behind?"),
+            (false, true) => format!("Uninstall {}?", view::count(all.len(), "item")), _ => format!("Uninstall “{one}”?") };
+        let a = self.alert(&title, if orphans { "Ticked items move to the Trash, and you can put them back. Space is freed when you empty the Trash." }
+            else { "Ticked items move to the Trash, and you can put them back. Unticked items only might belong, so check them first. Anything running is stopped before it moves." }, Some(("Move to Trash", true)));
+        a.setAccessoryView(Some(&both));
         self.sheet(&a, move || {
-            let paths: Vec<String> = files.iter().zip(&boxes).filter(|(_, b)| b.state() == NSControlStateValueOn).map(|(f, _)| f.path.clone()).collect();
-            if paths.is_empty() { return; }
-            let (name, items, group) = (name.clone(), items.clone(), group.clone());
-            begin(move || uninstall(name, paths, items, group));
+            let jobs: Vec<(Target, Vec<String>)> = all.iter().zip(&boxes).map(|((t, files), b)| (t.clone(), files.iter().zip(b).filter(|(_, b)| b.state() == NSControlStateValueOn).map(|(f, _)| f.path.clone()).collect::<Vec<_>>()))
+                .filter(|j| !j.1.is_empty()).collect();
+            if !jobs.is_empty() { begin(move || uninstall(jobs)); }
         });
     }
 }
@@ -1472,31 +1613,44 @@ fn turn_all_off(items: &[Item]) -> (Problems, Vec<TurnedOff>) {
     for i in items { match actions::turn_off(i) { Ok(t) => off.push(t), Err(e) => problems.push(e) } }
     (problems, off)
 }
-fn uninstall(name: String, paths: Vec<String>, items: Vec<Item>, group: Option<Group>) {
-    // Turn off first, otherwise macOS could restart it halfway through.
-    let on: Vec<Item> = items.into_iter().filter(|i| i.enabled && matches!(actions::off_by(i), actions::OffBy::Launchd | actions::OffBy::LoginList)).collect();
-    let (mut problems, off) = turn_all_off(&on);
-    // A login item that can't be switched off goes away with its app, so only system-wide failures matter here.
-    problems.retain(|_| on.iter().any(|i| i.kind == Kind::Daemon));
-    let mut alive = false;
-    if let Some(g) = &group {
-        problems.extend(actions::stop(g, false));
-        for _ in 0..20 {
-            alive = actions::alive(g);
-            if !alive { break; }
-            std::thread::sleep(Duration::from_millis(500));
+fn uninstall(jobs: Vec<(Target, Vec<String>)>) {
+    let (mut problems, mut off, mut gone) = (vec![], vec![], vec![]);
+    for (t, paths) in jobs {
+        // Turn off first, otherwise macOS could restart it halfway through.
+        let on: Vec<Item> = t.items.into_iter().filter(|i| i.enabled && matches!(actions::off_by(i), actions::OffBy::Launchd | actions::OffBy::LoginList)).collect();
+        let (p, o) = turn_all_off(&on);
+        // A login item that can't be switched off goes away with its app, so only system-wide failures matter here.
+        if on.iter().any(|i| i.kind == Kind::Daemon) { problems.extend(p); }
+        off.extend(o);
+        let mut alive = false;
+        if let Some(g) = &t.group {
+            problems.extend(actions::stop(g, false));
+            for _ in 0..20 {
+                alive = actions::alive(g);
+                if !alive { break; }
+                std::thread::sleep(Duration::from_millis(500));
+            }
         }
-    }
-    let removed = if alive {
-        problems.push(format!("“{name}” is still running, maybe asking you to save something. Nothing was moved to the Trash. Close it or use Force Stop, then try again."));
-        None
-    } else {
-        let (p, r) = actions::trash(&paths, &name, &rules());
+        if alive {
+            problems.push(format!("“{}” is still running, maybe asking you to save something. None of its files were moved to the Trash. Close it or use Force Stop, then try again.", t.name));
+            continue;
+        }
+        let (p, r) = actions::trash(&paths, &t.name, &rules());
         problems.extend(p);
-        Some(r).filter(|r| !r.files.is_empty())
-    };
+        if !r.files.is_empty() { gone.push(r); }
+    }
+    SEARCH.store(true, Ordering::SeqCst);
     on_main(move |c| {
-        if let Some(r) = removed { let s = c.ivars().history.borrow_mut().add_removed(r); c.saved(s); }
+        {
+            // Shows right away. The next look at the disk confirms it.
+            let mut d = c.ivars().data.borrow_mut();
+            let went = |p: &str| gone.iter().any(|r| r.files.iter().any(|f| f.0 == p));
+            d.apps.retain(|a| !went(&a.path));
+            for o in &mut d.orphans { o.files.retain(|f| !went(&f.0)); }
+            d.orphans.retain(|o| !o.files.is_empty());
+        }
+        for r in gone { let s = c.ivars().history.borrow_mut().add_removed(r); c.saved(s); }
+        c.ivars().many.borrow_mut().clear();
         finish(c, problems, off);
     });
 }
@@ -1572,6 +1726,7 @@ impl Controller {
         }
         if scanned { let new = iv.arrived.take(); if !new.is_empty() { self.announce(new); } }
         self.judge_all();
+        self.search_all();
         let answer = iv.waiting.borrow_mut().take();
         if let Some((a, id)) = answer { self.answer(a, id); }
     }
@@ -1603,10 +1758,12 @@ fn rehearse() {
                         println!("pick {arg}: {n:?}");
                         if let Some(n) = n { v.table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(n), false); }
                     }
+                    // Adds to the selection, like a Command-click.
+                    "also" => if let Some(n) = c.ivars().rows.borrow().iter().position(|r| r.name == arg) { v.table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(n), true); },
                     "act" => if let Some(a) = Act::ALL.iter().find(|a| format!("{a:?}") == arg) {
                         let offered = c.ivars().shown.borrow().as_ref().is_some_and(|i| i.offers(*a));
                         println!("act {arg}: offered {offered}");
-                        if offered { c.perform(*a); }
+                        if offered || *a == Act::Names { c.perform(*a); }
                     },
                     "update" => c.look_for_update(),
                     "flip" => c.flip_login(arg == "on"),
@@ -1624,7 +1781,7 @@ fn rehearse() {
                     "ok" => if let Some(s) = v.window.attachedSheet() { v.window.endSheet_returnCode(&s, NSAlertFirstButtonReturn) },
                     "cancel" => if let Some(s) = v.window.attachedSheet() { v.window.endSheet_returnCode(&s, NSAlertSecondButtonReturn) },
                     "info" => println!("{:?}", c.ivars().shown.borrow().as_ref().map(|i| format!("{i:#?}"))),
-                    "rows" => for r in c.ivars().rows.borrow().iter() { println!("{} | {} | {} | {} | {}", r.name, r.kind, r.maker, r.status, r.notes); },
+                    "rows" => for r in c.ivars().rows.borrow().iter() { println!("{} | {} | {} | {} | {:?} | {}", r.name, r.kind, r.maker, r.status, r.verdict, r.notes); },
                     "shot" => {
                         let w = v.window.attachedSheet().unwrap_or_else(|| v.window.clone());
                         let view = w.contentView().and_then(|v| unsafe { v.superview() }).expect("frame");

@@ -5,6 +5,7 @@ pub mod insight;
 pub mod leftovers;
 pub mod maker;
 pub mod online;
+pub mod orphans;
 pub mod procs;
 pub mod shell;
 pub mod startup;

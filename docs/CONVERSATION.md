@@ -101,4 +101,16 @@ It was meant to: trusted items were tucked away once their verdicts were ready.
 
 Version 0.3.1 keeps every item in the list and adds when each app was last opened, when it was installed and its size.
 
+## 11. Better at cleaning up
+
+> critique the app, how can it be done better ?
+
+Claude named eight gaps: apps that aren't running never appear, neither do files of deleted apps, only one item can be
+removed at a time, nothing is suggested, there is no history, stopped things can come back, the parts that need an
+administrator haven't been tried for real, and browser extensions are missing.
+
+> do all
+
+Version 0.4.0 covers the first four with All Apps, Leftovers, selecting several items and Worth Removing.
+
 The reasons behind these choices are in [DESIGN.md](DESIGN.md).

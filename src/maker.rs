@@ -70,7 +70,9 @@ pub(crate) fn parse(d: &str, chain: bool, apple: bool) -> Maker {
     if !chain { return plain(Trust::SelfSigned, &format!("Self-signed as “{leaf}”")); }
     if apple { return plain(Trust::Apple, "Apple"); }
     if leaf == "Apple Mac OS Application Signing" {
-        return Maker { trust: Trust::AppStore, name: "App Store developer".into(), team };
+        // Only Apple can put its own identifiers in the App Store, as it does for Pages or Xcode.
+        let own = field("Identifier=").is_some_and(|i| i.starts_with("com.apple."));
+        return Maker { trust: Trust::AppStore, name: if own { "Apple" } else { "App Store developer" }.into(), team };
     }
     let name = leaf.strip_prefix("Developer ID Application: ").unwrap_or(&leaf);
     let name = name.rsplit_once(" (").map_or(name, |n| n.0).to_string();
@@ -80,6 +82,13 @@ pub(crate) fn parse(d: &str, chain: bool, apple: bool) -> Maker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn knows_apples_own_app_store_apps() {
+        let d = |id: &str| format!("Identifier={id}\nAuthority=Apple Mac OS Application Signing\nTeamIdentifier=ABCDE12345\n");
+        assert_eq!(parse(&d("com.apple.Pages"), true, false).name, "Apple");
+        assert_eq!(parse(&d("com.other.app"), true, false).name, "App Store developer");
+        assert_eq!(parse(&d("com.apple.Pages"), false, false).trust, Trust::SelfSigned);
+    }
     #[test]
     fn tells_apple_unsigned_and_missing_apart() {
         assert_eq!(read("/bin/ls").trust, Trust::Apple);

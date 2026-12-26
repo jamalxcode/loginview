@@ -23,4 +23,15 @@ fn main() {
         }
         println!("BOOT {:?} | {} | on:{} | {:?} | {:?}", i.kind, i.name, i.enabled, i.label, i.subject());
     }
+    if std::env::args().any(|a| a == "--orphans") {
+        let r = lccore::leftovers::Rules::new(&home);
+        let labels: Vec<String> = startup::scan(&home, unsafe { libc::getuid() }, &[]).into_iter().filter_map(|i| i.label).collect();
+        let t = std::time::Instant::now();
+        let here = lccore::orphans::Installed::find(&r, &labels);
+        let now = lccore::actions::now();
+        for o in lccore::orphans::find(&r, &here, insight::catalog::saved(&std::env::var("LC_CATALOG_HOME").unwrap_or(home.clone())).as_deref(), false) {
+            println!("ORPHAN {} | {} files | {} MB | {} days | maker here: {} | likely: {}", o.name, o.files.len(), o.size() >> 20, o.changed.map_or(-1, |c| (now as i64 - c) / 86_400), o.maker_here, o.likely(now as i64));
+        }
+        println!("{} apps, {} identifiers, {:.1?}", lccore::orphans::apps(&r).len(), here.ids.len(), t.elapsed());
+    }
 }

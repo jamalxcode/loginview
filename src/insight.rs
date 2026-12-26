@@ -88,23 +88,43 @@ fn remember(path: &str, seal: Seal, bundle_id: Option<String>) -> Quick {
 }
 /// The answers from last time, so a list doesn't start out empty. `quick` still checks each of them again.
 pub fn remembered() -> BTreeMap<String, Quick> {
-    let all: BTreeMap<String, (u64, Quick)> = std::fs::read(folder(&home()).join("verdicts.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let all: BTreeMap<String, (u64, Quick)> = std::fs::read(folder(&home()).join("checked.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     all.into_iter().filter(|(p, (s, _))| *s == stamp(p)).map(|(p, (_, q))| (p, q)).collect()
 }
 pub fn remember_all() {
-    if let Ok(b) = serde_json::to_vec(&*QUICK.lock().unwrap()) { let _ = write(&home(), "verdicts.json", &b); }
+    if let Ok(b) = serde_json::to_vec(&*QUICK.lock().unwrap()) { let _ = write(&home(), "checked.json", &b); }
 }
 
 /// How much an app is used, as far as macOS knows. Times are seconds since 1970.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Usage { pub opened: Option<i64>, pub added: Option<i64>, pub size: Option<u64> }
+pub struct Usage {
+    pub opened: Option<i64>,
+    pub added: Option<i64>,
+    pub size: Option<u64>,
+    /// When the app last wrote its own settings or caches. Only for apps whose files can all be seen.
+    pub traced: Option<i64>,
+}
+/// Most apps write something each time they open, so their newest file is the next best thing to a date from macOS.
+fn trace(app: &str, home: &str) -> Option<i64> {
+    let v = plist::Value::from_file(format!("{app}/Contents/Info.plist")).ok()?;
+    let id = v.as_dictionary()?.get("CFBundleIdentifier")?.as_string()?.to_string();
+    // A sandboxed app keeps its files in a container that macOS doesn't let others look into, so its silence means nothing.
+    if Path::new(&format!("{home}/Library/Containers/{id}")).exists() { return None; }
+    ["Preferences/{}.plist", "Saved Application State/{}.savedState", "HTTPStorages/{}", "Caches/{}", "Application Support/{}", "WebKit/{}"].iter()
+        .filter_map(|p| std::fs::metadata(format!("{home}/Library/{}", p.replace("{}", &id))).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64).max()
+}
 pub fn usage(path: &str) -> Usage {
     // Spotlight keeps these dates. Reading them opens no files and raises no prompts.
     let r = run("/usr/bin/mdls", &["-raw", "-name", "kMDItemLastUsedDate", "-name", "kMDItemDateAdded", path], LIMIT);
     let mut dates = r.out.split('\0').map(utc);
     let (opened, added) = (dates.next().flatten(), dates.next().flatten());
-    let size = run("/usr/bin/du", &["-sk", path], LIMIT).out.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()).map(|k| k * 1024);
-    Usage { opened: opened.filter(|_| path.ends_with(".app")), added, size }
+    // Measuring a big app reads thousands of entries, so once a day is enough unless it changes.
+    static SIZES: std::sync::Mutex<BTreeMap<String, (u64, std::time::Instant, Option<u64>)>> = std::sync::Mutex::new(BTreeMap::new());
+    let known = SIZES.lock().unwrap().get(path).filter(|s| s.0 == stamp(path) && s.1.elapsed() < Duration::from_secs(86_400)).map(|s| s.2);
+    let size = known.unwrap_or_else(|| run("/usr/bin/du", &["-sk", path], LIMIT).out.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()).map(|k| k * 1024));
+    SIZES.lock().unwrap().insert(path.to_string(), (stamp(path), std::time::Instant::now(), size));
+    Usage { opened: opened.filter(|_| path.ends_with(".app")), added, size, traced: if path.ends_with(".app") { trace(path, &home()) } else { None } }
 }
 /// Reads "2026-12-25 03:57:18 +0000".
 fn utc(t: &str) -> Option<i64> {
@@ -133,7 +153,10 @@ pub fn seal(path: &str) -> Seal {
         Trust::SelfSigned => return Seal::SelfSigned,
         t => {
             let verify = |more: &[&str]| run("/usr/bin/codesign", &[&["--verify", "--strict"], more, &[path]].concat(), LIMIT);
-            let r = verify(&[]);
+            let mut r = verify(&[]);
+            // Finder tags on a folder fail the strict check, though every file still matches what the maker signed.
+            let tagged = !r.ok && r.err.contains("detritus");
+            if tagged { r = run("/usr/bin/codesign", &["--verify", path], LIMIT); }
             if r.err.contains("CERT_REVOKED") { return Seal::Revoked; }
             if !r.ok && !r.err.is_empty() {
                 // Some apps add files to themselves. That's untidy, but a changed program is worse.
@@ -142,7 +165,7 @@ pub fn seal(path: &str) -> Seal {
             if t == Trust::Apple { return Seal::Apple; }
             if path.ends_with(".app") && run("/usr/sbin/spctl", &["--assess", "--type", "execute", "-vv", path], LIMIT).err.contains("REVOKED") { return Seal::Revoked; }
             if t == Trust::AppStore { return Seal::AppStore; }
-            if verify(&["-R=notarized"]).ok { Seal::Notarized } else { Seal::NotNotarized }
+            if (if tagged { run("/usr/bin/codesign", &["--verify", "-R=notarized", path], LIMIT) } else { verify(&["-R=notarized"]) }).ok { Seal::Notarized } else { Seal::NotNotarized }
         }
     }
 }
@@ -274,7 +297,7 @@ fn stem(label: &str) -> Option<String> {
 
 /// Uses Apple's name without Apple's signature.
 pub fn poses_as_apple(names: &[&str], m: &Maker) -> bool {
-    !matches!(m.trust, Trust::Apple | Trust::Unreadable | Trust::Missing)
+    !matches!(m.trust, Trust::Apple | Trust::Unreadable | Trust::Missing) && !(m.trust == Trust::AppStore && m.name == "Apple")
         && names.iter().any(|n| { let n = n.to_lowercase(); n.starts_with("com.apple.") || n.starts_with("apple ") || n == "apple" })
 }
 /// A guess, so it only ever counts together with something else.
@@ -422,9 +445,22 @@ pub mod catalog {
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone, Debug, Serialize, Deserialize)]
-    pub struct Entry { pub name: String, pub desc: String, pub home: String, pub apps: Vec<String>, pub marks: Vec<String> }
+    pub struct Entry { pub name: String, pub desc: String, pub home: String, pub apps: Vec<String>, pub marks: Vec<String>,
+        /// "Caches/Some App", for folders that carry an app's name instead of its identifier.
+        #[serde(default)] pub folders: Vec<String> }
+    impl Entry {
+        pub fn ids(&self) -> impl Iterator<Item = String> + '_ { self.marks.iter().map(|m| m.trim_end_matches(".plist").to_lowercase()) }
+    }
     #[derive(Default, Serialize, Deserialize)]
     pub struct Catalog { pub at: u64, pub entries: Vec<Entry> }
+    impl Catalog {
+        /// Lists saved by older versions have no folders yet.
+        pub fn complete(&self) -> bool { self.entries.iter().any(|e| !e.folders.is_empty()) }
+        pub fn owner(&self, id: &str) -> Option<&Entry> {
+            self.entries.iter().filter(|e| !e.apps.is_empty() && e.marks.iter().any(|m| m.len() >= id.len() && m.is_char_boundary(id.len()) && m[..id.len()].eq_ignore_ascii_case(id) && matches!(&m[id.len()..], "" | ".plist" | ".savedState"))).min_by_key(|e| e.name.len())
+        }
+        pub fn folder(&self, place: &str, name: &str) -> Option<&Entry> { let f = format!("{place}/{name}"); self.entries.iter().filter(|e| e.folders.contains(&f)).min_by_key(|e| e.name.len()) }
+    }
     static SAVED: Mutex<Option<Arc<Catalog>>> = Mutex::new(None);
 
     pub fn saved(home: &str) -> Option<Arc<Catalog>> {
@@ -446,23 +482,24 @@ pub mod catalog {
             _ => {}
         }
     }
-    pub(super) fn parse(json: &[u8], now: u64) -> Option<Catalog> {
+    pub(crate) fn parse(json: &[u8], now: u64) -> Option<Catalog> {
         let v: serde_json::Value = serde_json::from_slice(json).ok()?;
         let entries: Vec<Entry> = v.as_array()?.iter().filter_map(|c| {
             let text = |k: &str| c[k].as_str().unwrap_or_default().to_string();
-            let (mut apps, mut marks) = (vec![], vec![]);
+            let (mut apps, mut marks, mut folders) = (vec![], vec![], vec![]);
             for a in c["artifacts"].as_array()? {
                 for s in a["app"].as_array().into_iter().flatten().filter_map(|s| s.as_str()) { apps.push(s.rsplit('/').next().unwrap_or(s).to_string()); }
                 for k in ["uninstall", "zap"] {
                     let mut all = vec![];
                     strings(&a[k], &mut all);
+                    folders.extend(all.iter().filter_map(|s| s.strip_prefix("~/Library/")).filter(|s| s.split('/').count() == 2 && !s.contains('*') && !s.contains('.')).map(str::to_string));
                     // The last part of each path or identifier is enough to recognise a helper.
                     marks.extend(all.iter().map(|s| s.rsplit('/').next().unwrap_or(s).to_string()).filter(|s| s.contains('.') && s.len() > 7));
                 }
             }
             marks.sort();
             marks.dedup();
-            (!apps.is_empty() || !marks.is_empty()).then(|| Entry { name: c["name"][0].as_str().unwrap_or_default().into(), desc: text("desc"), home: text("homepage"), apps, marks })
+            (!apps.is_empty() || !marks.is_empty()).then(|| Entry { name: c["name"][0].as_str().unwrap_or_default().into(), desc: text("desc"), home: text("homepage"), apps, marks, folders })
         }).collect();
         (entries.len() > 1).then_some(Catalog { at: now, entries })
     }

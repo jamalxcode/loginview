@@ -11,7 +11,7 @@ Why Login Control works the way it does, and what could come next.
 
 ## Look and feel
 
-- It follows the usual Mac layout: a sidebar for the four lists, a sortable table in the middle, an inspector on the right, and a unified toolbar with search.
+- It follows the usual Mac layout: a sidebar for the lists, a sortable table in the middle, an inspector on the right, and a unified toolbar with search.
 - It uses real AppKit controls instead of lookalikes, so light and dark mode, text selection and keyboard shortcuts come from macOS.
 - Stopping, opening at login and uninstalling are three separate things, and the first two say that the app stays installed. When nothing is running, Stop is greyed out with the reason instead of missing.
 - Every action is available from the inspector, the right-click menu and the menu bar.
@@ -44,6 +44,15 @@ Why Login Control works the way it does, and what could come next.
 - **Not opened lately** means more than two months, and only when macOS has a date. A missing date is shown as "Not recorded" and always sorts last, because a guess could cost someone an app they need.
 - A helper counts as used when its app is used.
 - The hint never stops or removes anything.
+- **Worth Removing** repeats what the other lists show, with a reason that can be checked. It never replaces them.
+- When macOS has no date for an app, the newest of the app's own files stands in, after half a year of silence. Sandboxed apps are left out, because their files can't be seen and silence would mean nothing.
+
+## Leftovers
+
+- A file counts as a leftover only if it's named after an app identifier, or after an app in Homebrew's public list, and that app isn't on this Mac. Spotlight is asked too, so apps outside the Applications folders count as installed. Anything else can't be told apart from the person's own files and isn't listed.
+- Files start unticked when the same maker still has an app here, when they belong to a building block many apps share, or when something changed them in the last month.
+- macOS asks before one app looks inside another's container, so those are listed without a size unless Full Disk Access is on.
+- They go to the Trash like everything else, and can be put back.
 
 ## Going online
 
