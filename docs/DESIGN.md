@@ -6,7 +6,8 @@ Why Login Control works the way it does, and what could come next.
 
 1. **Awareness first.** Show what is running, what started at login and what suddenly appeared, before offering any action.
 2. **Then control.** Kill it, pause it or completely uninstall it.
-3. **Always a way back.** Turned off items can be turned on again, and uninstalled files can be put back from the Trash.
+3. **Clean up what was once useful.** Something can be trusted and still no longer be needed, so trust is never a reason to hide it.
+4. **Always a way back.** Turned off items can be turned on again, and uninstalled files can be put back from the Trash.
 
 ## Look and feel
 
@@ -33,8 +34,16 @@ Why Login Control works the way it does, and what could come next.
 - **Trusted** means Apple made it, reviewed it or scanned it, and nothing speaks against it. Everything else is **Unknown**, which is normal for home-made tools.
 - One or two virus scanners flagging something is often a false alarm, so that alone gives Unknown.
 - Changed files next to an intact program are only a note, because some apps change themselves.
-- Things that need a look come first. Trusted things are tucked away but one click from view, and a search always covers them.
-- **I Know This** remembers why something needed a look. If the maker, the signature, what it starts or that reason changes, it comes back.
+- Things that need a look come first, but nothing is hidden or folded away. Version 0.3.0 tucked trusted and known items away, and that was wrong: something approved once can still be worth removing later.
+- Rows show "Checking…" until every verdict is ready, then settle once. Last time's verdicts are kept, so later launches start settled.
+- **I Know This** is only a label. If the maker, the signature, what it starts or the reason for a second look changes, the label goes.
+
+## Spotting what's no longer useful
+
+- Each app shows when it was last opened, when it was installed and how much space it takes. All of these can be sorted.
+- **Not opened lately** means more than two months, and only when macOS has a date. A missing date is shown as "Not recorded" and always sorts last, because a guess could cost someone an app they need.
+- A helper counts as used when its app is used.
+- The hint never stops or removes anything.
 
 ## Going online
 

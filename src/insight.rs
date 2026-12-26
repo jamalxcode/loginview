@@ -77,7 +77,7 @@ pub fn look(s: &Subject, home: &str) -> Local {
 pub struct About { pub text: String, pub site: String }
 
 /// Just enough to give a verdict for every row in a list.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Quick { pub seal: Seal, pub bundle_id: Option<String>, pub scan: Option<Scan> }
 static QUICK: std::sync::Mutex<BTreeMap<String, (u64, Quick)>> = std::sync::Mutex::new(BTreeMap::new());
 fn remember(path: &str, seal: Seal, bundle_id: Option<String>) -> Quick {
@@ -86,6 +86,36 @@ fn remember(path: &str, seal: Seal, bundle_id: Option<String>) -> Quick {
     QUICK.lock().unwrap().insert(path.to_string(), (stamp(path), q.clone()));
     q
 }
+/// The answers from last time, so a list doesn't start out empty. `quick` still checks each of them again.
+pub fn remembered() -> BTreeMap<String, Quick> {
+    let all: BTreeMap<String, (u64, Quick)> = std::fs::read(folder(&home()).join("verdicts.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    all.into_iter().filter(|(p, (s, _))| *s == stamp(p)).map(|(p, (_, q))| (p, q)).collect()
+}
+pub fn remember_all() {
+    if let Ok(b) = serde_json::to_vec(&*QUICK.lock().unwrap()) { let _ = write(&home(), "verdicts.json", &b); }
+}
+
+/// How much an app is used, as far as macOS knows. Times are seconds since 1970.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Usage { pub opened: Option<i64>, pub added: Option<i64>, pub size: Option<u64> }
+pub fn usage(path: &str) -> Usage {
+    // Spotlight keeps these dates. Reading them opens no files and raises no prompts.
+    let r = run("/usr/bin/mdls", &["-raw", "-name", "kMDItemLastUsedDate", "-name", "kMDItemDateAdded", path], LIMIT);
+    let mut dates = r.out.split('\0').map(utc);
+    let (opened, added) = (dates.next().flatten(), dates.next().flatten());
+    let size = run("/usr/bin/du", &["-sk", path], LIMIT).out.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()).map(|k| k * 1024);
+    Usage { opened: opened.filter(|_| path.ends_with(".app")), added, size }
+}
+/// Reads "2026-12-25 03:57:18 +0000".
+fn utc(t: &str) -> Option<i64> {
+    let n: Vec<i64> = t.trim().strip_suffix(" +0000")?.split(['-', ' ', ':']).map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    let [y, m, d, h, min, s] = n[..] else { return None };
+    // Days since 1970, counting years from March so that a leap day comes last.
+    let (y, m) = if m > 2 { (y, m - 3) } else { (y - 1, m + 9) };
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + d - 1 - 719_468;
+    Some(days * 86_400 + h * 3600 + min * 60 + s)
+}
+
 /// Checks a program once, and again only after its file changed.
 pub fn quick(path: &str) -> Quick {
     if let Some((s, q)) = QUICK.lock().unwrap().get(path) && *s == stamp(path) { return q.clone(); }
@@ -468,6 +498,13 @@ mod tests {
         assert_eq!(judge(&Signs { scan: Some(Scan::Known { bad: 9, total: 70 }), ..signs(Seal::Notarized) }).0, Verdict::Suspicious);
         assert_eq!(judge(&Signs { scan: Some(Scan::Known { bad: 1, total: 70 }), ..signs(Seal::Notarized) }).0, Verdict::Unknown);
         assert_eq!(judge(&Signs { scan: Some(Scan::NeverSeen), ..signs(Seal::Notarized) }).0, Verdict::Trusted);
+    }
+    #[test]
+    fn reads_spotlight_dates() {
+        assert_eq!(utc("1970-01-01 00:00:00 +0000"), Some(0));
+        assert_eq!(utc("2024-02-29 12:00:00 +0000"), Some(1_709_208_000));
+        assert_eq!(utc("(null)"), None);
+        assert_eq!(utc(""), None);
     }
     #[test]
     fn names_that_look_random_or_pretend() {

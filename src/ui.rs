@@ -48,6 +48,14 @@ fn date_short(t: i64) -> String {
     });
     F.with(|f| f.stringFromDate(&NSDate::dateWithTimeIntervalSince1970(t as f64)).to_string())
 }
+fn date_day(t: i64) -> String {
+    thread_local!(static F: Retained<NSDateFormatter> = {
+        let f = NSDateFormatter::new();
+        f.setLocalizedDateFormatFromTemplate(&ns("dMMMyy"));
+        f
+    });
+    F.with(|f| f.stringFromDate(&NSDate::dateWithTimeIntervalSince1970(t as f64)).to_string())
+}
 fn date_text(t: i64) -> String {
     let d = NSDate::dateWithTimeIntervalSince1970(t as f64);
     NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(&d, NSDateFormatterStyle::MediumStyle, NSDateFormatterStyle::ShortStyle).to_string()
@@ -65,9 +73,6 @@ struct Views {
     empty: Retained<NSTextField>,
     status: Retained<NSStatusItem>,
     banner: Retained<NSStackView>,
-    foot: Retained<NSStackView>,
-    count: Retained<NSTextField>,
-    fold: Retained<NSButton>,
 }
 
 pub struct Ivars {
@@ -89,8 +94,6 @@ pub struct Ivars {
     /// A login switch that was just flipped, shown that way until the Mac has been checked again.
     flipped: RefCell<Option<(String, bool)>>,
     settings: OnceCell<SettingsWindow>,
-    /// Whether trusted and recognised things are shown too.
-    unfolded: Cell<bool>,
     /// An answer to a notification that came before the first look at this Mac was done.
     waiting: RefCell<Option<(Answer, String)>>,
     /// Arrivals not announced yet, until it's clear whether they also start by themselves.
@@ -204,8 +207,6 @@ define_class!(
         }
         #[unsafe(method(loginSwitch:))]
         fn login_switch(&self, s: &NSSwitch) { self.flip_login(s.state() == NSControlStateValueOn); }
-        #[unsafe(method(fold:))]
-        fn fold(&self, _s: Option<&AnyObject>) { self.ivars().unfolded.set(!self.ivars().unfolded.get()); self.reload(); }
         #[unsafe(method(openAtLogin:))]
         fn open_at_login(&self, b: &NSButton) {
             if let Err(e) = notice::open_at_login(b.state() == NSControlStateValueOn) { self.tell("That couldn’t be changed", &e); }
@@ -312,7 +313,7 @@ impl Controller {
             views: OnceCell::new(), data: RefCell::default(), history: RefCell::new(History::open(path, actions::now())), rows: RefCell::default(),
             section: Cell::new(Section::Running), selected: RefCell::default(), shown: RefCell::default(), search: RefCell::default(),
             apple: Cell::new(false), filling: Cell::new(false), scanned: Cell::new(false),
-            insights: RefCell::default(), looking: RefCell::default(), flipped: RefCell::default(), settings: OnceCell::new(), unfolded: Cell::new(false), waiting: RefCell::default(), arrived: RefCell::default(),
+            insights: RefCell::default(), looking: RefCell::default(), flipped: RefCell::default(), settings: OnceCell::new(), waiting: RefCell::default(), arrived: RefCell::default(),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -328,7 +329,6 @@ impl Controller {
         if action == Some(sel!(toggleApple:)) {
             m.setState(if self.ivars().apple.get() { NSControlStateValueOn } else { NSControlStateValueOff });
         }
-        if action == Some(sel!(fold:)) { m.setState(if self.ivars().unfolded.get() { NSControlStateValueOn } else { NSControlStateValueOff }); }
         if action == Some(sel!(checkForUpdates:)) { return !BUSY.load(Ordering::SeqCst); }
         if action == Some(sel!(knowAll:)) { return !self.ivars().history.borrow().arrivals().is_empty(); }
         true
@@ -361,11 +361,11 @@ impl Controller {
             let c = NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), &ns(id));
             c.setTitle(&ns(title));
             c.setWidth(width);
-            c.setMinWidth(50.0);
+            c.setMinWidth(44.0);
             // Numbers and dates are most useful biggest or newest first.
-            let up = !matches!(id, "memory" | "cpu" | "date");
+            let up = !matches!(id, "memory" | "cpu" | "date" | "size");
             c.setSortDescriptorPrototype(Some(&NSSortDescriptor::sortDescriptorWithKey_ascending(Some(&ns(id)), up)));
-            if matches!(id, "memory" | "cpu") { c.headerCell().setAlignment(NSTextAlignment::Right); }
+            if matches!(id, "memory" | "cpu" | "size") { c.headerCell().setAlignment(NSTextAlignment::Right); }
             table.addTableColumn(&c);
         }
         unsafe { table.setMenu(Some(&self.item_menu(mtm))) };
@@ -389,14 +389,11 @@ impl Controller {
         get.setTag(Act::ALL.iter().position(|x| *x == Act::FullList).unwrap_or(99) as NSInteger);
         get.setToolTip(Some(&ns(Act::FullList.help())));
         let banner = bar_of(&label("Ordinary apps that open at login are missing from this list. macOS only shows them after you approve it once.", &small, &NSColor::labelColor(), mtm), &get);
-        let count = label("", &small, &NSColor::secondaryLabelColor(), mtm);
-        let fold = unsafe { NSButton::buttonWithTitle_target_action(&ns("Show"), Some(self), Some(sel!(fold:)), mtm) };
-        let foot = bar_of(&count, &fold);
         // Hidden bars take no room in a stack.
         let column = stack(mtm, 0.0);
         column.setTranslatesAutoresizingMaskIntoConstraints(false);
         content.addSubview(&column);
-        for v in [&*banner as &NSView, &*table_scroll, &*foot] {
+        for v in [&*banner as &NSView, &*table_scroll] {
             column.addArrangedSubview(v);
             v.widthAnchor().constraintEqualToAnchor(&column.widthAnchor()).setActive(true);
         }
@@ -453,7 +450,7 @@ impl Controller {
         menu.setDelegate(Some(ProtocolObject::from_ref(self)));
         status.setMenu(Some(&menu));
 
-        let _ = self.ivars().views.set(Views { window, sidebar, table, details, empty, status, banner, foot, count, fold });
+        let _ = self.ivars().views.set(Views { window, sidebar, table, details, empty, status, banner });
         let v = self.ivars().views.get().expect("just set");
         unsafe {
             for t in [&v.sidebar, &v.table] {
@@ -563,7 +560,6 @@ impl Controller {
         self.add_act(&m, Act::FullList, "");
         self.add(&m, "Show Parts of macOS", Some(sel!(toggleApple:)), "", true);
         self.add(&m, "I Know Everything New", Some(sel!(knowAll:)), "", true);
-        self.add(&m, "Show Trusted and Known", Some(sel!(fold:)), "", true);
         line(&m);
         self.add(&m, "Toggle Sidebar", Some(sel!(toggleSidebar:)), "s", false).setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Control);
         self.add(&m, "Toggle Inspector", Some(sel!(toggleInspector:)), "i", false).setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Control);
@@ -627,7 +623,7 @@ impl Controller {
             } else {
                 rules.push(text.leadingAnchor().constraintEqualToAnchor_constant(&c.leadingAnchor(), 2.0));
             }
-            if matches!(k.as_str(), "memory" | "cpu") {
+            if matches!(k.as_str(), "memory" | "cpu" | "size") {
                 text.setAlignment(NSTextAlignment::Right);
                 text.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(NSFont::systemFontSize(), unsafe { NSFontWeightRegular })));
             }
@@ -642,7 +638,7 @@ impl Controller {
         } else {
             let rows = self.ivars().rows.borrow();
             let r = rows.get(row)?;
-            (view::cell(r, &k, &date_short), pictured.then(|| NSWorkspace::sharedWorkspace().iconForFile(&ns(&r.icon))))
+            (view::cell(r, &k, if k == "opened" { &date_day } else { &date_short }), pictured.then(|| NSWorkspace::sharedWorkspace().iconForFile(&ns(&r.icon))))
         };
         if let Some(f) = unsafe { cell.textField() } { f.setStringValue(&ns(&text)); f.setToolTip(Some(&ns(&text))); }
         if let Some(i) = unsafe { cell.imageView() } { i.setImage(image.as_deref()); }
@@ -706,16 +702,10 @@ impl Controller {
 
         let total = rows.len();
         let memory: u64 = rows.iter().filter_map(|r| r.memory).sum();
-        let tucked = rows.iter().filter(|r| r.tucked).count();
-        let open = iv.unfolded.get() || !iv.search.borrow().is_empty();
-        if !open { rows.retain(|r| !r.tucked); }
-        v.foot.setHidden(tucked == 0 || !iv.search.borrow().is_empty());
-        v.count.setStringValue(&ns(&format!("{} trusted or known to you", view::count(tucked, "item"))));
-        v.fold.setTitle(&ns(if open { "Hide" } else { "Show" }));
         v.banner.setHidden(s != Section::Startup || iv.history.borrow().full().is_some() || !iv.scanned.get());
         let mut sub = view::count(total, "item");
         if s == Section::Running { sub += &format!(", {} of memory", view::bytes(memory)); }
-        let hint = if !rows.is_empty() { String::new() } else if total > 0 { "Nothing needs your attention here.".into() } else if !iv.scanned.get() { sub = "Checking…".into(); "Looking at what runs on this Mac…".into() }
+        let hint = if total > 0 { String::new() } else if !iv.scanned.get() { sub = "Checking…".into(); "Looking at what runs on this Mac…".into() }
             else if !iv.search.borrow().is_empty() { "No matches".into() }
             else { match s {
                 Section::New => format!("Nothing new.\nWatching since {}. Anything that shows up later appears here.", iv.history.borrow().began().map(|b| date_text(b as i64)).unwrap_or_default()),
@@ -1057,7 +1047,7 @@ impl Controller {
         self.saved(r);
         self.after_history();
     }
-    /// Tucks a program away, or brings it back, everywhere it shows up.
+    /// Labels a program as known, or takes the label off, everywhere it shows up.
     fn set_familiar(&self, id: &str, on: bool) {
         let iv = self.ivars();
         let ids = iv.data.borrow().same(id);
@@ -1144,18 +1134,32 @@ impl Controller {
             p.dedup();
             p
         };
+        let mut wholes: Vec<String> = paths.iter().map(|p| grouping::outer_app(p).unwrap_or(p.clone())).collect();
+        wholes.sort();
+        wholes.dedup();
         if JUDGING.swap(true, Ordering::SeqCst) { return; }
         std::thread::spawn(move || {
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            std::thread::scope(|s| for _ in 0..4 {
-                s.spawn(|| while let Some(p) = paths.get(next.fetch_add(1, Ordering::SeqCst)) {
-                    let (p, q) = (p.clone(), insight::quick(p));
-                    on_main(move |c| {
-                        let mut d = c.ivars().data.borrow_mut();
-                        if d.facts.get(&p) != Some(&q) { d.facts.insert(p, q); drop(d); c.reload(); }
-                    });
-                });
-            });
+            // Last time's answers fill the list right away. Then everything is checked again and shown in one go, so rows don't jump around.
+            static SAVED: Mutex<Option<Vec<(String, insight::Quick)>>> = Mutex::new(None);
+            let old = if SAVED.lock().unwrap().is_none() { insight::remembered() } else { Default::default() };
+            if !old.is_empty() { on_main(move |c| { for (p, q) in old { c.ivars().data.borrow_mut().facts.entry(p).or_insert(q); } c.reload(); }); }
+            let mut facts = each(&paths, insight::quick);
+            facts.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut saved = SAVED.lock().unwrap();
+            if saved.as_ref() != Some(&facts) {
+                *saved = Some(facts.clone());
+                insight::remember_all();
+                on_main(move |c| { c.ivars().data.borrow_mut().facts.extend(facts); c.reload(); });
+            }
+            drop(saved);
+            // Sizes and dates change slowly and take longer to read.
+            static LAST: Mutex<Option<(Vec<String>, Instant)>> = Mutex::new(None);
+            let due = LAST.lock().unwrap().as_ref().is_none_or(|(w, t)| *w != wholes || t.elapsed() > Duration::from_secs(600));
+            if due {
+                let usage = each(&wholes, insight::usage);
+                on_main(move |c| { c.ivars().data.borrow_mut().usage.extend(usage); c.reload(); });
+                *LAST.lock().unwrap() = Some((wholes, Instant::now()));
+            }
             JUDGING.store(false, Ordering::SeqCst);
         });
     }
@@ -1427,6 +1431,16 @@ impl Controller {
 
 fn open_url(u: &str) { if let Some(u) = NSURL::URLWithString(&ns(u)) { NSWorkspace::sharedWorkspace().openURL(&u); } }
 
+/// Looks at several paths, four at a time.
+fn each<T: Send>(paths: &[String], look: impl Fn(&str) -> T + Sync) -> Vec<(String, T)> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = Mutex::new(vec![]);
+    std::thread::scope(|s| for _ in 0..4 {
+        s.spawn(|| while let Some(p) = paths.get(next.fetch_add(1, Ordering::SeqCst)) { let t = look(p); done.lock().unwrap().push((p.clone(), t)); });
+    });
+    done.into_inner().unwrap()
+}
+
 /// Runs one action at a time, away from the main thread, then checks the Mac again.
 fn begin(f: impl FnOnce() + Send + 'static) {
     if BUSY.swap(true, Ordering::SeqCst) { return; }
@@ -1599,7 +1613,6 @@ fn rehearse() {
                     // The inspector alone, because its see-through background hides it from "shot".
                     "panel" => { println!("panel {:?} of {:?}", v.details.frame().size, v.details.enclosingScrollView().map(|s| s.contentSize())); picture(&v.details, arg); }
                     "settings" => c.show_settings(),
-                    "fold" => { c.ivars().unfolded.set(!c.ivars().unfolded.get()); c.reload(); }
                     "login" => println!("login {arg}: {:?} on={} approval={}", if arg == "look" { Ok(()) } else { notice::open_at_login(arg == "on") }, notice::opens_at_login(), notice::needs_approval()),
                     // As if a button in a notification was clicked: "notice Keep NAME".
                     "notice" => if let Some((a, name)) = arg.split_once(' ') {

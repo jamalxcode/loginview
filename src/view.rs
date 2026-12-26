@@ -2,7 +2,7 @@
 use lccore::actions::{self, OffBy};
 use lccore::grouping::{self, Group};
 use lccore::history::History;
-use lccore::insight::{self, Access, Checks, Local, Quick, Scan, Seal, Signs, Subject, Verdict};
+use lccore::insight::{self, Access, Checks, Local, Quick, Usage, Scan, Seal, Signs, Subject, Verdict};
 use lccore::online::{Advice, Suggestion};
 use lccore::maker::{Maker, Trust};
 use lccore::startup::{Item, Kind};
@@ -31,25 +31,28 @@ pub struct Row {
     pub date: Option<i64>,
     /// None while it's being checked, and for things that have nothing to check.
     pub verdict: Option<Verdict>,
-    /// Trusted or recognised, so it only shows when asked for.
-    pub tucked: bool,
+    /// True until its first verdict is ready.
+    pub checking: bool,
+    pub opened: Option<i64>,
+    pub size: Option<u64>,
 }
 
 /// (identifier, title, width). The name takes whatever room is left.
-pub const COLUMNS: [(&str, &str, f64); 9] = [
-    ("name", "Name", 180.0), ("verdict", "Verdict", 84.0), ("kind", "Type", 150.0), ("maker", "Made By", 150.0), ("status", "Status", 70.0),
-    ("notes", "Notes", 150.0), ("memory", "Memory", 88.0), ("cpu", "% CPU", 60.0), ("date", "Date", 110.0),
+pub const COLUMNS: [(&str, &str, f64); 11] = [
+    ("name", "Name", 150.0), ("verdict", "Verdict", 74.0), ("kind", "Type", 132.0), ("maker", "Made By", 112.0), ("status", "Status", 56.0),
+    ("opened", "Last Opened", 78.0), ("size", "On Disk", 58.0), ("memory", "Memory", 62.0), ("cpu", "% CPU", 46.0),
+    ("notes", "Notes", 120.0), ("date", "Date", 110.0),
 ];
 pub fn shows(s: Section, col: &str) -> bool {
     match s {
-        Section::Running => !matches!(col, "kind" | "status"),
-        Section::Startup => matches!(col, "name" | "verdict" | "kind" | "maker" | "status" | "notes"),
+        Section::Running => !matches!(col, "kind" | "status" | "date"),
+        Section::Startup => matches!(col, "name" | "verdict" | "kind" | "maker" | "status" | "notes" | "opened" | "size"),
         Section::New => matches!(col, "name" | "verdict" | "kind" | "maker" | "date"),
         Section::Undo => matches!(col, "name" | "kind" | "date"),
     }
 }
 pub fn date_title(s: Section) -> &'static str {
-    match s { Section::Running => "Running Since", Section::New => "First Seen", _ => "Date" }
+    match s { Section::New => "First Seen", _ => "Date" }
 }
 
 #[derive(Default)]
@@ -59,6 +62,8 @@ pub struct Data {
     pub makers: HashMap<String, Maker>,
     /// By path, filled in by a background check.
     pub facts: HashMap<String, Quick>,
+    /// By path, for the whole app a program belongs to.
+    pub usage: HashMap<String, Usage>,
 }
 
 pub fn bytes(b: u64) -> String {
@@ -94,6 +99,16 @@ fn notes(new: bool, maker: Option<&Maker>, path: &str, root: bool) -> String {
     n.join(", ")
 }
 
+/// Two months. Long enough that a holiday doesn't make everything look unused.
+const LATELY: i64 = 60 * 24 * 3600;
+/// Days since it was opened, when that's long ago. Without a date there's no hint, because a guess could cost someone a useful app.
+fn stale(opened: Option<i64>, now: i64) -> Option<i64> { opened.map(|o| now - o).filter(|d| *d > LATELY).map(|d| d / 86_400) }
+/// The app a row belongs to, or its own file. A helper inside an app is as useful as the app itself.
+pub fn whole(d: &Data, id: &str) -> Option<String> {
+    let p = subject(d, id)?.path;
+    Some(grouping::outer_app(&p).unwrap_or(p))
+}
+
 impl Data {
     pub fn verdict(&self, h: &History, id: &str) -> Option<(Verdict, String)> {
         let s = subject(self, id)?;
@@ -118,6 +133,7 @@ impl Data {
     }
     pub fn rows(&self, s: Section, h: &History, apple: bool, search: &str) -> Vec<Row> {
         let maker = |id: &str| self.makers.get(id).map(|m| m.name.clone()).unwrap_or_default();
+        let now = actions::now() as i64;
         let mut rows: Vec<Row> = match s {
             Section::Running => self.groups.iter().filter(|g| apple || !g.is_system).map(|g| {
                 let path = g.app.as_ref().unwrap_or(&g.path);
@@ -151,10 +167,12 @@ impl Data {
         };
         if matches!(s, Section::Running | Section::Startup | Section::New) {
             for r in &mut rows {
-                if self.groups.iter().any(|g| g.id == r.id && !g.is_system && actions::protected(g)) { r.tucked = true; }
-                let Some((v, why)) = self.verdict(h, &r.id) else { continue };
+                if let Some(u) = whole(self, &r.id).and_then(|p| self.usage.get(&p)) {
+                    (r.opened, r.size) = (u.opened, u.size);
+                    if stale(u.opened, now).is_some() { r.notes = if r.notes.is_empty() { "Not opened lately".into() } else { format!("Not opened lately, {}", r.notes) }; }
+                }
+                let Some((v, why)) = self.verdict(h, &r.id) else { r.checking = subject(self, &r.id).is_some(); continue };
                 r.verdict = Some(v);
-                r.tucked = s != Section::New && !h.is_new(&r.id) && (v == Verdict::Trusted || h.familiar(&r.id) == Some(&why));
                 if v != Verdict::Trusted && h.familiar(&r.id) == Some(&why) { r.notes = if r.notes.is_empty() { "You know this".into() } else { format!("You know this, {}", r.notes) }; }
             }
         }
@@ -174,15 +192,19 @@ fn rank(r: &Row) -> u8 {
 }
 pub fn sort(rows: &mut [Row], key: &str, up: bool) {
     if key == "verdict" {
-        // Within a verdict, whatever uses the most memory matters most, else the name decides.
+        // Names don't change, so rows stay where they are while memory goes up and down.
         sort(rows, "name", true);
-        rows.sort_by_key(|r| std::cmp::Reverse(r.memory));
         rows.sort_by_key(|r| if up { rank(r) } else { 3 - rank(r) });
         return;
     }
     let none = |_: i64| String::new();
+    // What isn't known goes last either way, so it can't pass for the oldest or the smallest.
+    let blank = |r: &Row| match key { "opened" => r.opened.is_none(), "size" => r.size.is_none(), _ => false };
     rows.sort_by(|a, b| {
+        if blank(a) != blank(b) { return blank(a).cmp(&blank(b)); }
         let o = match key {
+            "opened" => a.opened.cmp(&b.opened),
+            "size" => a.size.cmp(&b.size),
             "memory" => a.memory.cmp(&b.memory),
             "cpu" => a.cpu.partial_cmp(&b.cpu).unwrap_or(std::cmp::Ordering::Equal),
             "date" => a.date.cmp(&b.date),
@@ -195,7 +217,9 @@ pub fn cell(r: &Row, key: &str, date: &dyn Fn(i64) -> String) -> String {
     match key {
         "name" => r.name.clone(),
         "kind" => r.kind.clone(),
-        "verdict" => r.verdict.map(|v| format!("{v:?}")).unwrap_or_default(),
+        "verdict" => r.verdict.map(|v| format!("{v:?}")).unwrap_or_else(|| if r.checking { "Checking…".into() } else { String::new() }),
+        "opened" => r.opened.map(date).unwrap_or_default(),
+        "size" => r.size.map(bytes).unwrap_or_default(),
         "maker" => r.maker.clone(),
         "status" => r.status.clone(),
         "notes" => r.notes.clone(),
@@ -228,7 +252,7 @@ impl Act {
             Act::Online => "Check Online",
             Act::Ask => "Ask Claude…",
             Act::Identify => "Read Its Maker…",
-            Act::Forget => "Stop Hiding This",
+            Act::Forget => "Remove “I Know This”",
         }
     }
     pub fn help(self) -> &'static str {
@@ -241,14 +265,14 @@ impl Act {
             Act::Uninstall => "Lists its files first. Nothing moves until you agree.",
             Act::TurnOff => "It stays installed, and you can turn this back on.",
             Act::Settings => "Opens Login Items & Extensions in System Settings.",
-            Act::Known => "Tucks it away with the trusted ones. It comes back if its maker, signature or setup changes.",
+            Act::Known => "Labels it so you remember you’ve checked it. It stays in the list, and the label goes if its maker, signature or setup changes.",
             Act::Reveal => "Shows its file in Finder.",
             Act::TurnOn => "Starts by itself again, at the next login if not right away.",
             Act::PutBack => "Moves its files back from the Trash.",
             Act::FullList => "macOS asks for Touch ID or your password each time.",
             Act::Online => "Looks up what it does, who runs the servers it uses and, with your key, whether virus scanners know it.",
             Act::Ask => "Shows you what will be sent first. Needs your own Claude key.",
-            Act::Forget => "Shows it in the main list again.",
+            Act::Forget => "Takes the label off again.",
             Act::Identify => "macOS asks for Touch ID or your password once. Nothing is changed.",
         }
     }
@@ -523,6 +547,19 @@ pub fn info(d: &Data, h: &History, id: &str, x: Option<&Insight>, date: &dyn Fn(
     } else {
         return None;
     }
+    if let Some(u) = whole(d, id).and_then(|p| d.usage.get(&p)) {
+        const TIP: &str = "From macOS. It can miss apps that open by themselves or stay open for weeks, so check before you remove something.";
+        match (u.opened, stale(u.opened, actions::now() as i64)) {
+            (Some(o), Some(days)) => {
+                i.full("Last opened", format!("{}, {days} days ago", date(o)), TIP, Tone::Warn);
+                if i.note.is_empty() { i.note = format!("You haven’t opened this for {days} days. If you no longer need it, turn off Open at login or uninstall it."); }
+            }
+            (Some(o), None) => i.full("Last opened", date(o), TIP, Tone::Plain),
+            _ => i.full("Last opened", "Not recorded", "macOS has no date for this. That doesn’t mean it’s unused.", Tone::Dim),
+        }
+        if let Some(a) = u.added { i.full("Installed", date(a), "When it was put where it is now. Updating or moving an app can reset this.", Tone::Plain); }
+        if let Some(s) = u.size { i.full("On disk", bytes(s), "The app only. Uninstall also shows the other files it left.", Tone::Plain); }
+    }
     if let Some(s) = h.first_seen(id) { i.fact("First seen", date(s as i64)); }
     if let Some(p) = i.path.clone() {
         i.fact("Where", p);
@@ -589,24 +626,43 @@ mod tests {
     }
 
     #[test]
-    fn known_and_trusted_things_are_tucked_away_until_they_change() {
+    fn nothing_is_ever_hidden_and_the_known_label_goes_when_things_change() {
         let mut d = Data { items: vec![item("a", Kind::Agent)], ..Default::default() };
         let p = std::env::temp_dir().join(format!("lc-view-{}.json", std::process::id()));
         let mut h = History::open(p.clone(), 1);
         h.record(vec![lccore::history::Sighting { id: "a".into(), name: "a".into(), path: None, maker: None, verified: false, setup: None }], 1, false).unwrap();
         let fact = |seal| Quick { seal, bundle_id: None, scan: None };
         let row = |d: &Data, h: &History| d.rows(Section::Startup, h, false, "").remove(0);
-        assert!(row(&d, &h).verdict.is_none() && !row(&d, &h).tucked);
+        assert!(row(&d, &h).verdict.is_none() && row(&d, &h).checking);
         d.facts.insert("/Applications/Thing.app".into(), fact(Seal::Notarized));
-        assert!(row(&d, &h).tucked);
+        assert_eq!(row(&d, &h).verdict, Some(Verdict::Trusted)); // Still in the list.
         d.facts.insert("/Applications/Thing.app".into(), fact(Seal::Unsigned));
-        assert!(!row(&d, &h).tucked);
+        assert!(!row(&d, &h).notes.contains("You know this"));
         h.set_familiar("a", d.verdict(&h, "a").map(|v| v.1)).unwrap();
-        assert!(row(&d, &h).tucked);
+        assert!(row(&d, &h).notes.contains("You know this"));
         d.facts.insert("/Applications/Thing.app".into(), fact(Seal::Broken));
         let r = row(&d, &h);
-        assert!(!r.tucked && r.verdict == Some(Verdict::Suspicious));
+        assert!(!r.notes.contains("You know this") && r.verdict == Some(Verdict::Suspicious));
         std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn only_a_known_old_date_counts_as_not_opened_lately() {
+        let mut d = Data { items: vec![item("a", Kind::Agent)], ..Default::default() };
+        let now = actions::now() as i64;
+        let mut look = |opened| {
+            d.usage.insert("/Applications/Thing.app".into(), Usage { opened, added: None, size: Some(2048) });
+            (d.rows(Section::Startup, &history(), false, "").remove(0).notes, info(&d, &history(), "a", None, &day).unwrap())
+        };
+        let (n, i) = look(Some(now - 90 * 86_400));
+        assert!(n.contains("Not opened lately") && i.note.contains("90 days") && i.offers(Act::Uninstall));
+        for o in [None, Some(now - 86_400)] { let (n, i) = look(o); assert!(!n.contains("lately") && i.note.is_empty()); }
+        let r = |id: &str, opened| Row { id: id.into(), opened, ..Default::default() };
+        let mut rows = vec![r("none", None), r("new", Some(9)), r("old", Some(1))];
+        for (up, want) in [(true, ["old", "new", "none"]), (false, ["new", "old", "none"])] {
+            sort(&mut rows, "opened", up);
+            assert_eq!(rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), want);
+        }
     }
 
     #[test]

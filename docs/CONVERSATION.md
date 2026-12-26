@@ -91,4 +91,14 @@ login list is incomplete, suspicious items first, and an "I know this" mark.
 
 All of this is in version 0.3.0.
 
+## 10. Nothing hidden
+
+> when starting login control app, i get a full list, that gets reduced, is that correct ?
+
+It was meant to: trusted items were tucked away once their verdicts were ready.
+
+> i want to see them all, i might have Oked them once, but now they are no longier useful, i dont want anything hidden, its more about cleaning up what was once useful and no longer
+
+Version 0.3.1 keeps every item in the list and adds when each app was last opened, when it was installed and its size.
+
 The reasons behind these choices are in [DESIGN.md](DESIGN.md).

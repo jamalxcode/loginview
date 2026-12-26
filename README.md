@@ -11,10 +11,11 @@ macOS blocks it the first time you open it. [Install](#install) says what to do.
 
 ## What it does
 
-- **A verdict for everything:** Trusted, Unknown or Suspicious, with the reasons. Suspicious and unknown items come first. Trusted ones, and ones you mark with **I Know This**, are tucked away.
+- **A verdict for everything:** Trusted, Unknown or Suspicious, with the reasons. Suspicious and unknown items come first, and every item always stays in the list. **I Know This** adds a label to the ones you've checked.
 - **Running Now:** everything running outside macOS itself, with who made it, its memory and its processor use. Helpers are grouped under their app.
 - **Starts at Login:** login apps, background agents, system-wide services, scheduled commands and leftover helper files.
 - **Just Appeared:** anything that wasn't there before. An eye in the menu bar counts new arrivals, and a notification lets you Keep, Stop or Remove them.
+- **What's no longer useful:** when each app was last opened, when it was installed and how much space it takes. Sort by **Last Opened** to see the oldest first. Apps you haven't opened for two months are marked **Not opened lately**.
 - **Off & Removed:** what you turned off or uninstalled, so you can undo it.
 
 Each item has an **Open at login** switch and **Stop**, **Pause** and **Force Stop** buttons. All of them keep the app
@@ -31,12 +32,15 @@ open it at login. It doesn't list browser extensions.
 | Where it came from and when | This Mac. macOS seldom records the website. |
 | Which app a helper or leftover belongs to, and whether it looks safe to remove | This Mac, and more reliably after **Check Online** |
 | Hidden folders, restarting by itself, using Apple's name, random-looking names | This Mac |
+| When it was last opened, installed, and its size | This Mac. macOS doesn't record every app, and its dates can miss apps that open by themselves. |
 | Whether its maker or what it starts has changed | This Mac |
 | What you let it access, such as the camera or keystrokes | This Mac, after you give Login Control Full Disk Access |
 | The servers it's connected to | This Mac. System-wide services stay hidden. |
 | What it does, and who runs those servers | **Check Online** |
 | Whether virus scanners know it | **Check Online**, with your own free VirusTotal key |
 | A plain explanation and a suggestion | **Ask Claude**, with your own Claude key |
+
+Parts of macOS itself are left out unless you choose **Show Parts of macOS**.
 
 A verdict is an opinion based on these checks. No app can prove that another one is safe.
 
